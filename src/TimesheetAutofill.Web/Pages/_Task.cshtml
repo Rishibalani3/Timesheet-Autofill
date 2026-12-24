@@ -1,0 +1,12 @@
+@model (WorkedTask Task, string? Link)
+<span class="task">
+    @if (Model.Link is not null)
+    {
+        <a href="@Model.Link" target="_blank" rel="noopener noreferrer">#@Model.Task.Id</a>
+    }
+    else
+    {
+        <span class="id">#@Model.Task.Id</span>
+    }
+    <span>@Model.Task.Title</span>
+</span>

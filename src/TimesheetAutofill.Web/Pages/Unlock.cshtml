@@ -1,0 +1,12 @@
+@page
+@model UnlockModel
+@{ ViewData["Title"] = "Unlock"; }
+<h1>Unlock</h1>
+@if (Model.Error is not null)
+{
+    <p class="notice error" role="alert">@Model.Error</p>
+}
+<form method="post" class="stack">
+    <label>Access key <input type="password" name="Key" autocomplete="current-password" required autofocus /></label>
+    <button>Unlock</button>
+</form>

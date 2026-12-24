@@ -1,0 +1,201 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = "Missing time";
+    string Long(DateOnly d) => d.ToString("dddd, d MMMM", CultureInfo.InvariantCulture);
+    string Short(DateOnly d) => d.ToString("d MMM", CultureInfo.InvariantCulture);
+}
+<div class="head">
+    <div>
+        <h1>Missing time</h1>
+        @if (Model.Draft?.Report is { Employee: { } person } shown)
+        {
+            <p class="quiet">Employee @person.Number@(person.Email is null ? "" : $", {person.Email}"). @Short(shown.From) to @Short(shown.To).</p>
+        }
+        else
+        {
+            <p class="quiet">Compares your timesheet with your Azure DevOps work.</p>
+        }
+    </div>
+    <form method="get" class="period" data-slow>
+        <label>From <input type="date" name="From" value="@Model.From?.ToString("yyyy-MM-dd")" /></label>
+        <label>To <input type="date" name="To" value="@Model.To?.ToString("yyyy-MM-dd")" /></label>
+        <button name="Check" value="true">Check my timesheet</button>
+        @if (Model.Draft?.IsChanged == true)
+        {
+            <p class="quiet">Checking again replaces the changes you made below.</p>
+        }
+    </form>
+</div>
+
+@if (Model.Errors.Count > 0)
+{
+    <div class="notice error" role="alert">
+        @foreach (var error in Model.Errors)
+        {
+            <p>@error</p>
+        }
+    </div>
+}
+
+@if (Model.Draft is not { } draft)
+{
+    if (Model.Errors.Count == 0)
+    {
+        <div class="empty">
+            <h2>Choose a period and check it</h2>
+            <p>The app finds your short days, then suggests tasks you worked on that are not on your timesheet yet. You can change every suggestion.</p>
+        </div>
+    }
+}
+else
+{
+    var missing = draft.Days.Where(d => d.Report.Gap > 0).ToList();
+    var gap = missing.Sum(d => d.Report.Gap);
+    var drafted = missing.Sum(d => d.Drafted);
+    var left = missing.Sum(d => Math.Max(0, d.Remaining));
+
+    <dl class="totals">
+        <div><dt>Missing</dt><dd>@IndexModel.Hours(gap)</dd><dd class="quiet">on @missing.Count @(missing.Count == 1 ? "day" : "days")</dd></div>
+        <div><dt>In your draft</dt><dd data-total="drafted">@IndexModel.Hours(drafted)</dd><dd class="quiet">not saved</dd></div>
+        <div><dt>Still to fill</dt><dd data-total="left">@IndexModel.Hours(left)</dd><dd class="quiet">@(left == 0 ? "nothing left" : "for you to add")</dd></div>
+    </dl>
+
+    @if (draft.Report.Warnings.Count > 0)
+    {
+        <ul class="notice">
+            @foreach (var warning in draft.Report.Warnings)
+            {
+                <li>@warning</li>
+            }
+        </ul>
+    }
+
+    <section class="calendar" aria-label="Days in this period">
+        <ol>
+            @for (var i = 0; i < IndexModel.Column(draft.Report.From); i++)
+            {
+                <li class="blank" aria-hidden="true"></li>
+            }
+            @foreach (var day in draft.Days)
+            {
+                var kind = IndexModel.Kind(day);
+                var words = $"{Long(day.Date)}: {IndexModel.KindText(day)}";
+                <li class="@kind">
+                    @if (day.Report.Gap > 0)
+                    {
+                        <a href="#@IndexModel.Key(day.Date)" aria-label="@words">
+                            <partial name="_Cell" model="day" />
+                        </a>
+                    }
+                    else
+                    {
+                        <div role="img" aria-label="@words"><partial name="_Cell" model="day" /></div>
+                    }
+                </li>
+            }
+        </ol>
+        <p class="legend quiet" aria-hidden="true"><span><i class="logged"></i>On your timesheet</span><span><i class="drafted"></i>In your draft</span><span><i class="gap"></i>Still missing</span></p>
+    </section>
+
+    @if (missing.Count == 0)
+    {
+        <div class="empty"><h2>No time is missing in this period</h2></div>
+    }
+
+    <form method="post" asp-page-handler="Edit" id="draft">
+        <input type="hidden" name="draftId" value="@draft.Id" />
+        @* Pressing Enter in a box uses a form's first button. Without this one, that would remove a task. *@
+        <button name="action" value="update" class="spoken" tabindex="-1" aria-hidden="true">Update</button>
+
+        @foreach (var day in missing)
+        {
+            var key = IndexModel.Key(day.Date);
+            <section class="day" id="@key" aria-labelledby="h-@key">
+                <header>
+                    <h2 id="h-@key">@Long(day.Date)</h2>
+                    <p><strong>@IndexModel.Hours(day.Report.Gap) missing</strong> <span class="quiet">of @IndexModel.Hours(day.Report.FullDay)</span></p>
+                </header>
+                <partial name="_Bar" model="day" />
+
+                @if (day.Report.Entries.Count > 0)
+                {
+                    <h3>Already on your timesheet</h3>
+                    <ul class="rows">
+                        @foreach (var entry in day.Report.Entries)
+                        {
+                            <li>
+                                <div><span>@IndexModel.EntryName(entry)</span><span class="quiet">@entry.Status.ToString()</span></div>
+                                <span class="fixed">@IndexModel.Hours(entry.Hours)</span>
+                            </li>
+                        }
+                    </ul>
+                }
+
+                @if (day.Lines.Count > 0)
+                {
+                    <h3>Suggested</h3>
+                    <ul class="rows">
+                        @foreach (var line in day.Lines)
+                        {
+                            var s = line.Suggestion;
+                            <li>
+                                <div>
+                                    <partial name="_Task" model="(s.Task, Model.TaskLink(s.Task.Id))" />
+                                    <span class="quiet">@s.Target.ProjectName (@s.Target.ProjectNo / @s.Target.TaskNo)</span>
+                                    <span class="quiet">@IndexModel.Because(s)</span>
+                                </div>
+                                <div class="edit">
+                                    <label>
+                                        <span class="spoken">Hours for #@s.Task.Id on @Long(day.Date)</span>
+                                        <input type="number" name="@IndexModel.HoursName(day.Date, s.Task.Id)" value="@IndexModel.Number(line.Hours)"
+                                               min="0.01" max="@Draft.MaxHours" step="any" required /><span aria-hidden="true">h</span>
+                                    </label>
+                                    <span class="quiet">@(line.IsChanged ? $"was {IndexModel.Hours(s.Hours)}" : "estimate")</span>
+                                </div>
+                                <button class="plain" name="action" value="remove:@key:@s.Task.Id" formnovalidate aria-label="Remove #@s.Task.Id from @Long(day.Date)">Remove</button>
+                            </li>
+                        }
+                    </ul>
+                }
+
+                @if (IndexModel.Note(day) is { } note)
+                {
+                    <p class="hint">@note</p>
+                }
+                @if (!day.Report.HasTimesheet)
+                {
+                    <p class="hint">There is no timesheet for this week in Business Central yet.</p>
+                }
+
+                @if (day.Report.Suggestions.Count > 0)
+                {
+                    <footer>
+                        <p class="@(day.Remaining < 0 ? "over" : null)" role="status">@IndexModel.Balance(day)</p>
+                        @if (day.IsChanged)
+                        {
+                            <button class="plain" name="action" value="reset:@key" formnovalidate>Undo changes to this day</button>
+                        }
+                        @if (day.Lines.Count > 0)
+                        {
+                            <button class="second update" name="action" value="update:@key">Update</button>
+                        }
+                    </footer>
+                }
+
+                @if (day.Report.LeftOut.Count > 0)
+                {
+                    <details id="left-@key" open="@(day.Report.Suggestions.Count == 0)">
+                        <summary>@IndexModel.LeftOutText(day.Report.LeftOut)</summary>
+                        <ul class="rows">
+                            @foreach (var l in day.Report.LeftOut)
+                            {
+                                <li><div><partial name="_Task" model="(l.Task, Model.TaskLink(l.Task.Id))" /><span class="quiet">@l.Reason</span></div></li>
+                            }
+                        </ul>
+                    </details>
+                }
+            </section>
+        }
+    </form>
+}

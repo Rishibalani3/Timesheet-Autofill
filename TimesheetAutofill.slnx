@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TimesheetAutofill.Clients/TimesheetAutofill.Clients.csproj" />
+    <Project Path="src/TimesheetAutofill.Core/TimesheetAutofill.Core.csproj" />
+    <Project Path="src/TimesheetAutofill.Web/TimesheetAutofill.Web.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TimesheetAutofill.Tests/TimesheetAutofill.Tests.csproj" />
+  </Folder>
+</Solution>

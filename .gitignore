@@ -1,0 +1,27 @@
+# Build output
+bin/
+obj/
+.vs/
+*.user
+
+# Secrets. Only the example, which holds no values, is shared.
+.env
+.env.*
+!.env.example
+
+# Private: company names, internal details and code from other systems
+PRIVATE-NOTES.md
+PLAN.md
+PROGRESS.md
+
+# Private: the project owner's documents
+concepts.md
+architecture.md
+flows.md
+decisions.md
+onboarding.md
+manifest.md
+
+# Private: anything else
+private/
+reference/
