@@ -15,13 +15,17 @@ namespace TimesheetAutofill.Clients;
 public sealed record DevOpsOptions(
     string Organization, string Pat,
     IReadOnlyList<string> TaskEstimateFields, IReadOnlyList<string> BugEstimateFields,
-    string PatSource = "the settings");
+    string PatSource = "the settings")
+{
+    /// <summary>Tried in order, for completed hours. When empty, the app looks for them by name.</summary>
+    public IReadOnlyList<string> CompletedFields { get; init; } = [];
+}
 
 /// <summary>
 /// What someone worked on, read from Azure DevOps. Read only.
 ///
 /// Evidence for a day is one of two things done BY the person: an update to a task, or a commit
-/// linked to it. A task that is only assigned or active is not evidence.
+/// linked to it. Tasks that are only assigned to them are given separately.
 /// </summary>
 public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options) : IActivitySource
 {
@@ -29,9 +33,17 @@ public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options)
     private const int MaxCommitsPerRepository = 200;
     private const int UpdatesPerPage = 200;
     private const int Parallel = 8;
+    private const int MaxParents = 10;
+    private const int MaxOpenTasks = 100;
 
     [GeneratedRegex(@"(?<!\w)#(\d{1,9})\b")]
     private static partial Regex MentionedId();
+
+    private const string StandardCompleted = "Microsoft.VSTS.Scheduling.CompletedWork";
+
+    /// <summary>Names such as Dev Completed, Completed Hours, Actual Effort and Time Spent.</summary>
+    [GeneratedRegex(@"^(?!.*(estimat|remain|percent|%|date|point|count)).*(complet|actual.*(hour|hrs|work|effort|time)|(hour|time|effort).*spent)", RegexOptions.IgnoreCase)]
+    private static partial Regex CompletedName();
 
     /// <summary>Who the access token belongs to.</summary>
     public async Task<string?> GetAccountEmailAsync(CancellationToken ct)
@@ -64,30 +76,90 @@ public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options)
             tasks[id] = tasks.GetValueOrDefault(id) | evidence;
         }
 
-        await ReadTaskUpdatesAsync(email, from, Add, warnings, ct);
+        var completed = new Dictionary<(DateOnly, int), decimal>();
+        void AddHours(DateTimeOffset when, int id, decimal hours)
+        {
+            var key = (DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(when, zone).Date), id);
+            completed[key] = completed.GetValueOrDefault(key) + hours;
+        }
+
+        var completedFields = await FindCompletedFieldsAsync(ct);
+        var changed = await ReadTaskUpdatesAsync(email, from, completedFields, Add, AddHours, warnings, ct);
         await ReadCommitsAsync(email, from, to, zone, Add, warnings, ct);
 
-        var details = await ReadTasksAsync(found.Values.SelectMany(d => d.Keys).Distinct().ToList(), ct);
+        var open = await ReadOpenTasksAsync(email, ct);
+        var details = await ReadTasksAsync(found.Values.SelectMany(d => d.Keys).Concat(changed).Concat(open).Distinct().ToList(), email, completedFields, ct);
 
-        if (details.Count > 0 && details.Values.All(t => t.EstimateHours <= 0))
-            warnings.Add("None of your tasks has an estimate, so time is shared evenly. If they do have estimates, " +
-                         "check DEVOPS_TASK_ESTIMATE_FIELDS and DEVOPS_BUG_ESTIMATE_FIELDS.");
+        var worked = found.Values.SelectMany(d => d.Keys).ToHashSet();
+        var assigned = details.Values.Where(d => d.Mine && !worked.Contains(d.Task.Id)).Select(d => d.Task).ToList();
+
+        if (details.Count > 0 && details.Values.All(d => d.Task.CompletedHours <= 0))
+        {
+            warnings.Add("None of your tasks has completed hours, so the hours are estimates. If they do have completed hours, " +
+                         "put the name of that field in DEVOPS_COMPLETED_FIELDS.");
+            if (details.Values.All(d => d.Task.EstimateHours <= 0))
+                warnings.Add("None of your tasks has an estimate either, so time is shared evenly. If they do have estimates, " +
+                             "check DEVOPS_TASK_ESTIMATE_FIELDS and DEVOPS_BUG_ESTIMATE_FIELDS.");
+        }
 
         var byDay = found.ToDictionary(
             day => day.Key,
             day => (IReadOnlyList<WorkedTask>)day.Value
                 .Where(t => details.ContainsKey(t.Key))
                 .OrderBy(t => t.Key)
-                .Select(t => details[t.Key] with { Evidence = t.Value })
+                .Select(t => details[t.Key].Task with
+                {
+                    Evidence = t.Value,
+                    CompletedThatDay = Math.Max(0, completed.GetValueOrDefault((day.Key, t.Key)))
+                })
                 .ToList());
 
-        return new DevOpsActivity(byDay, warnings);
+        return new DevOpsActivity(byDay, assigned, warnings);
+    }
+
+    // ---------------- completed hours ----------------
+
+    /// <summary>
+    /// The fields that can hold completed hours. Many organizations have their own field for them, so it
+    /// is found by its name when the settings do not say. An organization's own field goes before the standard one.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> FindCompletedFieldsAsync(CancellationToken ct)
+    {
+        if (options.CompletedFields.Count > 0) return options.CompletedFields;
+        try
+        {
+            using var result = await SendAsync(HttpMethod.Get, "_apis/wit/fields?api-version=7.0", null, ct);
+            var own = Json.Items(result.RootElement, "value")
+                .Where(f => Json.Text(f, "type")?.ToLowerInvariant() is "double" or "integer" or "string" or "picklistdouble" or "picklistinteger")
+                .Select(f => (Name: Json.Text(f, "name") ?? "", Reference: Json.Text(f, "referenceName") ?? ""))
+                .Where(f => CompletedName().IsMatch(f.Name) && f.Reference.StartsWith("Custom.", StringComparison.OrdinalIgnoreCase))
+                // Some organizations also keep the hours of testers, so those of developers go first.
+                .OrderByDescending(f => f.Name.StartsWith("dev", StringComparison.OrdinalIgnoreCase)).ThenBy(f => f.Name)
+                .Select(f => f.Reference);
+            return [.. own, StandardCompleted];
+        }
+        catch (UserFacingException)
+        {
+            return [StandardCompleted]; // A bad token is reported by the reads that follow.
+        }
+    }
+
+    /// <summary>How much one update changed the completed hours.</summary>
+    private static decimal CompletedIn(JsonElement update, IReadOnlyList<string> completedFields)
+    {
+        if (Json.Get(update, "fields") is not { } fields) return 0;
+        foreach (var name in completedFields)
+            if (Json.Get(fields, name) is { } change && (Json.Number(change, "newValue") ?? Json.Number(change, "oldValue")) is not null)
+                return (Json.Number(change, "newValue") ?? 0) - (Json.Number(change, "oldValue") ?? 0);
+        return 0;
     }
 
     // ---------------- task updates ----------------
 
-    private async Task ReadTaskUpdatesAsync(
-        string email, DateOnly from, Action<DateTimeOffset, int, Evidence> add, List<string> warnings, CancellationToken ct)
+    /// <summary>Gives back every task that was looked at, whoever changed it.</summary>
+    private async Task<List<int>> ReadTaskUpdatesAsync(
+        string email, DateOnly from, IReadOnlyList<string> completedFields,
+        Action<DateTimeOffset, int, Evidence> add, Action<DateTimeOffset, int, decimal> addHours, List<string> warnings, CancellationToken ct)
     {
         // Quotes are doubled because the value sits inside a query string. The start is a day early
         // because query dates are not in the person's time zone. Add makes the exact cut.
@@ -103,19 +175,39 @@ public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options)
         if (ids.Count >= MaxWorkItems)
             warnings.Add($"You have many DevOps tasks, so only the {MaxWorkItems} changed most recently were checked.");
 
-        var updates = await InParallelAsync(ids, async id => (Id: id, When: await UpdatesByAsync(id, email, ct)), ct);
+        var updates = await InParallelAsync(ids, async id => (Id: id, When: await UpdatesByAsync(id, email, completedFields, ct)), ct);
 
         foreach (var (id, when) in updates)
-            foreach (var moment in when) add(moment, id, Evidence.TaskUpdate);
+            foreach (var (moment, hours) in when)
+            {
+                add(moment, id, Evidence.TaskUpdate);
+                addHours(moment, id, hours);
+            }
+
+        return ids;
+    }
+
+    /// <summary>Unfinished tasks assigned to this person, however long ago they were changed.</summary>
+    private async Task<List<int>> ReadOpenTasksAsync(string email, CancellationToken ct)
+    {
+        var query =
+            "SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] IN ('Task', 'Bug') " +
+            $"AND [System.AssignedTo] = '{email.Replace("'", "''")}' " +
+            "AND [System.State] NOT IN ('Closed', 'Done', 'Completed', 'Resolved', 'Removed') ORDER BY [System.ChangedDate] DESC";
+
+        using var result = await SendAsync(HttpMethod.Post,
+            $"_apis/wit/wiql?$top={MaxOpenTasks}&api-version=7.0", new { query }, ct);
+        return Json.Items(result.RootElement, "workItems").Select(w => w.GetProperty("id").GetInt32()).ToList();
     }
 
     /// <summary>
     /// When this person updated the task. The first update is the task being CREATED, which is often
-    /// a batch of future work, so it does not count.
+    /// a batch of future work, so it counts only if completed hours were entered with it.
     /// </summary>
-    private async Task<List<DateTimeOffset>> UpdatesByAsync(int id, string email, CancellationToken ct)
+    private async Task<List<(DateTimeOffset When, decimal Hours)>> UpdatesByAsync(
+        int id, string email, IReadOnlyList<string> completedFields, CancellationToken ct)
     {
-        var when = new List<DateTimeOffset>();
+        var when = new List<(DateTimeOffset, decimal)>();
 
         for (var skip = 0; ; skip += UpdatesPerPage)
         {
@@ -125,11 +217,12 @@ public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options)
 
             foreach (var update in updates)
             {
-                if (Json.Number(update, "rev") is not > 1) continue;
+                var hours = CompletedIn(update, completedFields);
+                if (Json.Number(update, "rev") is not > 1 && hours <= 0) continue;
                 if (Json.Get(update, "revisedBy") is not { } by || !Same(Json.Text(by, "uniqueName"), email)) continue;
                 if (Json.Get(update, "fields") is not { } fields
                     || Json.Get(fields, "System.ChangedDate") is not { } changed) continue;
-                if (Moment(Json.Text(changed, "newValue")) is { } moment) when.Add(moment);
+                if (Moment(Json.Text(changed, "newValue")) is { } moment) when.Add((moment, hours));
             }
 
             if (updates.Count < UpdatesPerPage) return when;
@@ -203,9 +296,11 @@ public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options)
 
     // ---------------- task details ----------------
 
-    private async Task<Dictionary<int, WorkedTask>> ReadTasksAsync(List<int> ids, CancellationToken ct)
+    /// <summary>Mine means it is assigned to this person now, and not removed.</summary>
+    private async Task<Dictionary<int, (WorkedTask Task, bool Mine)>> ReadTasksAsync(
+        List<int> ids, string email, IReadOnlyList<string> completedFields, CancellationToken ct)
     {
-        var tasks = new Dictionary<int, WorkedTask>();
+        var tasks = new Dictionary<int, (WorkedTask, bool)>();
 
         foreach (var batch in ids.Chunk(200))
         {
@@ -225,11 +320,48 @@ public sealed partial class DevOpsClient(HttpClient http, DevOpsOptions options)
                     .Select(name => Json.Number(fields, name))
                     .FirstOrDefault(value => value is not null) ?? 0;
 
-                tasks[id] = new WorkedTask(id, Json.Text(fields, "System.Title") ?? "", Math.Max(0, estimate), Evidence.None);
+                var completed = completedFields.Select(name => Json.Number(fields, name)).FirstOrDefault(value => value > 0) ?? 0;
+
+                var mine = Json.Get(fields, "System.AssignedTo") is { } to && Same(Json.Text(to, "uniqueName"), email)
+                    && !Same(Json.Text(fields, "System.State"), "Removed");
+                tasks[id] = (new WorkedTask(id, Json.Text(fields, "System.Title") ?? "", Math.Max(0, estimate), Evidence.None) { CompletedHours = completed }, mine);
             }
         }
 
         return tasks;
+    }
+
+    // ---------------- parents ----------------
+
+    public async Task<IReadOnlyDictionary<int, IReadOnlyList<int>>> GetParentsAsync(IReadOnlyCollection<int> ids, CancellationToken ct)
+    {
+        var parentOf = new Dictionary<int, int?>();
+
+        // One level at a time, so tasks under the same epic share the reads.
+        var level = ids.Distinct().ToList();
+        for (var depth = 0; depth <= MaxParents && level.Count > 0; depth++)
+        {
+            foreach (var batch in level.Chunk(200))
+            {
+                using var result = await SendAsync(HttpMethod.Get,
+                    $"_apis/wit/workitems?ids={string.Join(",", batch)}&fields=System.Parent&errorPolicy=omit&api-version=7.0", null, ct);
+
+                foreach (var id in batch) parentOf[id] = null;
+                foreach (var item in Json.Items(result.RootElement, "value"))
+                    if (Json.Get(item, "fields") is { } fields && Json.Number(fields, "System.Parent") is { } parent)
+                        parentOf[item.GetProperty("id").GetInt32()] = (int)parent;
+            }
+
+            level = level.Select(id => parentOf[id]).OfType<int>().Distinct().Where(id => !parentOf.ContainsKey(id)).ToList();
+        }
+
+        return ids.Distinct().ToDictionary(id => id, id =>
+        {
+            var above = new List<int>();
+            for (var next = parentOf[id]; next is { } parent && above.Count < MaxParents; next = parentOf.GetValueOrDefault(parent))
+                above.Add(parent);
+            return (IReadOnlyList<int>)above;
+        });
     }
 
     // ---------------- plumbing ----------------

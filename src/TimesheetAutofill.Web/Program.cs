@@ -29,7 +29,9 @@ builder.Services.AddSingleton(settings.Report);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<BcTokenCache>();
 builder.Services.AddSingleton<DraftStore>();
+builder.Services.AddSingleton(new TaskHistory(TaskHistory.PathFor(settings)));
 builder.Services.AddScoped<ReportService>();
+builder.Services.AddScoped<SaveService>();
 
 if (settings.Demo)
 {

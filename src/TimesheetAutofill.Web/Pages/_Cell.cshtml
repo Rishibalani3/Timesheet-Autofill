@@ -1,7 +1,0 @@
-@model DraftDay
-<span class="date">@Model.Date.ToString("ddd d", CultureInfo.InvariantCulture)</span>
-<span class="value">@IndexModel.CellText(Model)</span>
-@if (Model.Report.State is not (DayState.Weekend or DayState.Holiday))
-{
-    <partial name="_Bar" model="Model" />
-}

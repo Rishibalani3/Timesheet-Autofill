@@ -24,7 +24,7 @@ public class AppTests
     }
 
     /// <summary>Every required setting, with one of them replaced.</summary>
-    private static AppSettings LoadWith(string name, string value)
+    internal static AppSettings LoadWith(string name, string value)
     {
         var all = new Dictionary<string, string>(BcClientTests.Settings)
         {
@@ -62,6 +62,28 @@ public class AppTests
         Assert.Contains("BC_SERVICE_HOLIDAYS must be a service name, a colon, then the names of these fields: code, date",
             Assert.Throws<UserFacingException>(() => LoadWith("BC_SERVICE_HOLIDAYS", value)).Message);
 
+    [Fact]
+    public void Saving_needs_its_own_settings()
+    {
+        AppSettings With(params (string, string)[] set)
+        {
+            var all = new Dictionary<string, string>(BcClientTests.Settings)
+            {
+                ["BC_TENANT_ID"] = "t", ["BC_ENVIRONMENT"] = "Test", ["BC_COMPANY"] = "c", ["BC_CLIENT_ID"] = "i",
+                ["BC_CLIENT_SECRET"] = "s", ["BC_EMPLOYEE_NO"] = "E1", ["DEVOPS_ORGANIZATION"] = "o", ["DEVOPS_PAT"] = "p"
+            };
+            foreach (var (name, value) in set) all[name] = value;
+            return AppSettings.Load(all.GetValueOrDefault);
+        }
+
+        Assert.Null(With().Bc!.SaveTo);
+        var error = Assert.Throws<UserFacingException>(() => With(("BC_SAVE_TO", "Test"))).Message;
+        Assert.Contains("BC_SERVICE_SAVE", error);
+        Assert.Contains("BC_SERVICE_LINES", error);
+        Assert.Equal("Post", With(("BC_SAVE_TO", "Test"), ("BC_SERVICE_SAVE", BcClientTests.SaveNames),
+            ("BC_SERVICE_LINES", BcClientTests.AllLineNames)).Bc!.Saving!.Name);
+    }
+
     [Theory]
     [InlineData("name")]
     [InlineData("name/")]
@@ -93,43 +115,46 @@ public class AppTests
     }
 
     [Fact]
-    public async Task The_demo_shows_one_of_each_situation()
+    public async Task The_demo_shows_a_week_that_can_be_filled()
     {
-        var clock = new Fixed(new(2026, 12, 23, 12, 0, 0, TimeSpan.Zero));
+        var clock = new Fixed(new(2026, 12, 24, 12, 0, 0, TimeSpan.Zero));
         var demo = new DemoData(clock);
-        var report = await new ReportService(demo, demo, new ReportOptions(null, null, null), clock).RunAsync(null, null, default);
+        var week = await new ReportService(demo, demo, new ReportOptions(null, null, null), clock).RunAsync(null, default);
 
-        Assert.Empty(report.Warnings);
-        Assert.Equal([6m, 2m], report.Days[0].Suggestions.Select(s => s.Hours));
-        Assert.Equal(5m, report.Days[1].Suggested);
-        Assert.Equal(2m, report.Days[1].Suggestions.Single().LoggedElsewhere);
-        Assert.Contains(report.Days[1].LeftOut, l => l.Reason.Contains("Already filled"));
-        Assert.Equal(DayState.Locked, report.Days[2].State);
-        Assert.Equal(DayState.Holiday, report.Days[4].State);
+        Assert.Empty(week.Warnings);
+        Assert.True(week.HasTimesheet);
+        Assert.Equal(["Harbour Portal", "Northwind Stock", "Northwind Stock"], week.Lines.Select(l => l.Project));
+        Assert.Equal([8m, 4m, 0m, 0m], week.Days.Take(4).Select(d => d.Logged));
+        Assert.Equal([2417, 2436, 2444, 2425, 2431, 2440], week.Offers.Select(o => o.Task.Id));
+        Assert.Equal(DayState.Holiday, week.Days[4].State);
+
+        var draft = Draft.From(week).Fill(_ => 0).Draft;
+        Assert.All(week.Days, d => Assert.Equal(0, draft.Missing(d)));
     }
 
     [Fact]
     public async Task Missing_employee_details_are_reported_not_hidden()
     {
         var clock = new Fixed(new(2027, 1, 5, 12, 0, 0, TimeSpan.Zero));
-        var report = await new ReportService(new Bare(), new DemoData(clock), new ReportOptions("me@x.com", null, null), clock)
-            .RunAsync(null, null, default);
+        var week = await new ReportService(new Bare(), new DemoData(clock), new ReportOptions("me@x.com", null, null), clock)
+            .RunAsync(new(2026, 12, 30), default);
 
-        Assert.Equal(8, report.Days[0].FullDay);
-        Assert.False(report.Days[0].HasTimesheet);
-        Assert.Contains(report.Warnings, w => w.Contains("working hours"));
-        Assert.Contains(report.Warnings, w => w.Contains("time zone"));
-        Assert.Contains(report.Warnings, w => w.Contains("no holiday calendar for 2026"));
-        Assert.DoesNotContain(report.Warnings, w => w.Contains("no holiday calendar for 2027"));
+        Assert.Equal((new DateOnly(2026, 12, 28), 8m), (week.Start, week.Days[0].FullDay));
+        Assert.False(week.HasTimesheet);
+        Assert.Contains(week.Warnings, w => w.Contains("working hours"));
+        Assert.Contains(week.Warnings, w => w.Contains("time zone"));
+        Assert.Contains(week.Warnings, w => w.Contains("Project names"));
+        Assert.Contains(week.Warnings, w => w.Contains("no holiday calendar for 2026"));
+        Assert.DoesNotContain(week.Warnings, w => w.Contains("no holiday calendar for 2027"));
     }
 
     [Fact]
     public async Task A_devops_account_of_someone_else_stops_the_report()
     {
         var clock = new Fixed(new(2026, 12, 23, 12, 0, 0, TimeSpan.Zero));
-        Task<Report> Run(string? devOpsEmail) => new ReportService(
+        Task<WeekReport> Run(string? devOpsEmail) => new ReportService(
                 new Bare("other@example.com"), new DemoData(clock), new ReportOptions(devOpsEmail, null, null), clock)
-            .RunAsync(null, null, default);
+            .RunAsync(null, default);
 
         Assert.Contains("BC_EMPLOYEE_NO", (await Assert.ThrowsAsync<UserFacingException>(() => Run(null))).Message);
         Assert.NotEmpty((await Run("demo@example.com")).Days);
@@ -146,7 +171,13 @@ public class AppTests
         public Task<IReadOnlySet<DateOnly>?> GetHolidaysAsync(DateOnly from, DateOnly to, CancellationToken ct) =>
             Task.FromResult<IReadOnlySet<DateOnly>?>(new HashSet<DateOnly> { new(2027, 1, 1) });
         public Task<IReadOnlyList<WeekSheet>> GetWeeksAsync(DateOnly from, DateOnly to, CancellationToken ct) => Task.FromResult<IReadOnlyList<WeekSheet>>([]);
-        public Task<IReadOnlyList<DayEntry>> GetEntriesAsync(string no, CancellationToken ct) => Task.FromResult<IReadOnlyList<DayEntry>>([]);
+        public Task<IReadOnlyList<SheetLine>> GetLinesAsync(string no, CancellationToken ct) => Task.FromResult<IReadOnlyList<SheetLine>>([]);
+        public Task<LineNames?> GetNamesAsync(IReadOnlyCollection<SheetLine> lines, CancellationToken ct) => Task.FromResult<LineNames?>(null);
         public Task<IReadOnlyList<BcTask>> GetTasksAsync(IReadOnlyCollection<int> ids, CancellationToken ct) => Task.FromResult<IReadOnlyList<BcTask>>([]);
+        public Task<IReadOnlyList<BcTask>> GetProjectTasksAsync(IReadOnlyCollection<string> nos, CancellationToken ct) => Task.FromResult<IReadOnlyList<BcTask>>([]);
+        public string? CannotSave => "No.";
+        public bool KnowsProjectLinks => true;
+        public Task SaveAsync(string no, IReadOnlyList<SheetLine> lines, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<LinkedProject>> GetProjectsAsync(IReadOnlyCollection<int> ids, CancellationToken ct) => Task.FromResult<IReadOnlyList<LinkedProject>>([]);
     }
 }

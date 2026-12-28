@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using TimesheetAutofill.Core;
 
@@ -11,7 +12,14 @@ namespace TimesheetAutofill.Clients;
 /// </param>
 public sealed record BcOptions(
     string TenantId, string Environment, string Company, string ClientId, string ClientSecret, string EmployeeNo,
-    BcServices Services);
+    BcServices Services)
+{
+    /// <summary>The only environment that may be saved to. Null when the app may only read.</summary>
+    public string? SaveTo { get; init; }
+
+    /// <summary>The action that saves a week. Set when <see cref="SaveTo"/> is.</summary>
+    public BcService? Saving { get; init; }
+}
 
 /// <summary>The current Business Central access token. Held in memory only.</summary>
 public sealed class BcTokenCache
@@ -21,7 +29,7 @@ public sealed class BcTokenCache
 
 /// <summary>
 /// Reads one employee's timesheets straight from Business Central's OData web services.
-/// Every call to Business Central is a GET, so this version cannot change a timesheet.
+/// Everything is a GET, except <see cref="SaveAsync"/>, which works only for the environment named in the settings.
 /// </summary>
 public sealed class BcClient(HttpClient http, BcOptions options, BcTokenCache cache, TimeProvider clock) : ITimesheetSource
 {
@@ -112,53 +120,196 @@ public sealed class BcClient(HttpClient http, BcOptions options, BcTokenCache ca
         return weeks.OrderBy(w => w.Start).ToList();
     }
 
-    public async Task<IReadOnlyList<DayEntry>> GetEntriesAsync(string timesheetNo, CancellationToken ct)
+    public async Task<IReadOnlyList<SheetLine>> GetLinesAsync(string timesheetNo, CancellationToken ct)
     {
         if (!_ownTimesheets.Contains(timesheetNo)) throw NotYours();
 
         var (l, h) = (_bc.Lines, _bc.LineHours);
-        var lines = await ReadAsync(l, $"{l["timesheet"]} eq {Quoted(timesheetNo)}", ct);
-        if (lines.Count == 0) return [];
+        var rows = await ReadAsync(l, $"{l["timesheet"]} eq {Quoted(timesheetNo)}", ct);
+        if (rows.Count == 0) return [];
         var hours = await ReadAsync(h, $"{h["timesheet"]} eq {Quoted(timesheetNo)}", ct);
 
-        var entries = new List<DayEntry>();
-        foreach (var line in lines)
+        return rows.OrderBy(r => Json.Number(r, l["line"])).Select(row =>
         {
-            var status = Enum.TryParse<LineStatus>(Json.Text(line, l["status"]), ignoreCase: true, out var known)
+            var status = Enum.TryParse<LineStatus>(Json.Text(row, l["status"]), ignoreCase: true, out var known)
                 ? known
                 : throw new UserFacingException($"Timesheet {timesheetNo} has a line whose status is not recognised.");
 
-            foreach (var day in hours.Where(d => Json.Number(d, h["line"]) == Json.Number(line, l["line"])))
+            var byDate = new Dictionary<DateOnly, decimal>();
+            foreach (var day in hours.Where(d => Json.Number(d, h["line"]) == Json.Number(row, l["line"])))
                 if (Json.Date(day, h["date"]) is { } date)
-                    entries.Add(new DayEntry(date, Json.Text(line, l["project"]) ?? "", Json.Text(line, l["task"]) ?? "",
-                        Json.Number(day, h["hours"]) ?? 0, status, Json.Text(line, l["description"])));
-        }
+                    byDate[date] = byDate.GetValueOrDefault(date) + (Json.Number(day, h["hours"]) ?? 0);
 
-        return entries;
+            string? Optional(string word) => l.Has(word) ? Json.Text(row, l[word]) : null;
+
+            return new SheetLine(timesheetNo, Json.Text(row, l["project"]) ?? "", Json.Text(row, l["task"]) ?? "",
+                Json.Text(row, l["description"]), status, byDate)
+            {
+                LineNo = (int)(Json.Number(row, l["line"]) ?? 0),
+                Type = Optional("type"), Notes = Optional("notes"), AbsenceCode = Optional("absence code")
+            };
+        }).ToList();
     }
 
-    // ---------------- tasks ----------------
+    // ---------------- projects and tasks ----------------
+
+    public async Task<LineNames?> GetNamesAsync(IReadOnlyCollection<SheetLine> lines, CancellationToken ct)
+    {
+        var k = _bc.Tasks;
+        var byProject = lines.Where(l => l.ProjectNo != "").GroupBy(l => l.ProjectNo, StringComparer.OrdinalIgnoreCase).ToList();
+        try
+        {
+            var projects = await ProjectsAsync(byProject.Select(g => g.Key), ct);
+
+            // One request per project: Business Central refuses "or" between different fields.
+            var rows = new List<JsonElement>();
+            foreach (var project in byProject)
+                foreach (var numbers in project.Select(l => l.TaskNo).Where(t => t != "").Distinct().Chunk(FilterBatch))
+                    rows.AddRange(await ReadAsync(k,
+                        $"{k["project"]} eq {Quoted(project.Key)} and ({AnyOf(k["number"], numbers.Select(Quoted))})", ct));
+
+            return new LineNames(projects.ToDictionary(p => p.Key, p => p.Value.Name, StringComparer.OrdinalIgnoreCase),
+                ToTasks(rows, projects));
+        }
+        catch (UserFacingException) { return null; }
+    }
 
     public async Task<IReadOnlyList<BcTask>> GetTasksAsync(IReadOnlyCollection<int> devOpsIds, CancellationToken ct)
     {
-        var (k, p) = (_bc.Tasks, _bc.Projects);
-        var tasks = new List<JsonElement>();
-        foreach (var batch in devOpsIds.Where(id => id > 0).Distinct().Chunk(FilterBatch))
-            tasks.AddRange(await ReadAsync(k,
-                AnyOf(k["DevOps ID"], batch.Select(id => $"{id}")), ct));
+        var k = _bc.Tasks;
+        var rows = await ByDevOpsIdAsync(k, devOpsIds, ct);
 
         // Only "Posting" tasks accept time. The others are headings and totals.
-        var usable = tasks.Where(t => Same(Json.Text(t, k["type"]), "Posting")
-            && Json.Text(t, k["project"]) != null && Json.Text(t, k["number"]) != null).ToList();
+        var usable = rows.Where(t => Same(Json.Text(t, k["type"]), "Posting")).ToList();
+        return ToTasks(usable, await ProjectsAsync(usable.Select(t => Json.Text(t, k["project"])).OfType<string>(), ct));
+    }
 
+    public bool KnowsProjectLinks => _bc.Projects.Has("DevOps ID");
+
+    /// <summary>
+    /// The sync keeps a story's ID on its heading inside the project, and the ID of the epic or
+    /// feature on the project itself. The second is read only when its field is in the settings.
+    /// </summary>
+    public async Task<IReadOnlyList<LinkedProject>> GetProjectsAsync(IReadOnlyCollection<int> devOpsIds, CancellationToken ct)
+    {
+        var (k, p) = (_bc.Tasks, _bc.Projects);
+
+        var headings = await ByDevOpsIdAsync(k, devOpsIds, ct);
+        var names = await ProjectsAsync(headings.Select(t => Json.Text(t, k["project"])).OfType<string>(), ct);
+        var found = headings.Select(t => (Id: Json.Number(t, k["DevOps ID"]), No: Json.Text(t, k["project"])))
+            .Where(t => t.No != null)
+            .Select(t => new LinkedProject((int)(t.Id ?? 0), t.No!, names.TryGetValue(t.No!, out var known) ? known.Name : t.No!));
+
+        if (!p.Has("DevOps ID")) return found.ToList();
+
+        var direct = (await ByDevOpsIdAsync(p, devOpsIds, ct))
+            .Select(r => (Id: Json.Number(r, p["DevOps ID"]), No: Json.Text(r, p["number"]), Name: Json.Text(r, p["name"])))
+            .Where(r => r.No != null)
+            .Select(r => new LinkedProject((int)(r.Id ?? 0), r.No!, r.Name ?? r.No!));
+        return found.Concat(direct).ToList();
+    }
+
+    public async Task<IReadOnlyList<BcTask>> GetProjectTasksAsync(IReadOnlyCollection<string> projectNos, CancellationToken ct)
+    {
+        var k = _bc.Tasks;
+        var projects = await ProjectsAsync(projectNos, ct);
+        var rows = new List<JsonElement>();
+        foreach (var batch in projects.Where(p => p.Value.Open).Select(p => p.Key).Chunk(FilterBatch))
+            rows.AddRange(await ReadAsync(k, AnyOf(k["project"], batch.Select(Quoted)), ct));
+        return ToTasks(rows.Where(t => Same(Json.Text(t, k["type"]), "Posting")), projects);
+    }
+
+    // ---------------- saving ----------------
+
+    public string? CannotSave =>
+        options.SaveTo is null || options.Saving is null
+            ? "Saving is switched off. The setting BC_SAVE_TO switches it on."
+        : !Same(options.SaveTo, options.Environment)
+            ? "Saving is allowed only in the environment named in BC_SAVE_TO, and the app is connected to another one."
+        : options.Environment.Contains("prod", StringComparison.OrdinalIgnoreCase)
+            ? "This version saves only to a sandbox, not to a production environment."
+        : null;
+
+    public async Task SaveAsync(string timesheetNo, IReadOnlyList<SheetLine> openLines, CancellationToken ct)
+    {
+        if (CannotSave is { } reason) throw new UserFacingException(reason);
+        if (!_ownTimesheets.Contains(timesheetNo)) throw NotYours();
+
+        var s = options.Saving!;
+        var week = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [s["timesheet"]] = timesheetNo,
+            [s["lines"]] = openLines.Select(line => new Dictionary<string, object>
+            {
+                [s["line"]] = line.LineNo.ToString(CultureInfo.InvariantCulture),
+                [s["type"]] = line.Type ?? "",
+                [s["description"]] = line.Description ?? "",
+                [s["notes"]] = line.Notes ?? "",
+                [s["project"]] = line.ProjectNo,
+                [s["task"]] = line.TaskNo,
+                [s["absence code"]] = line.AbsenceCode ?? "",
+                [s["days"]] = line.Hours.OrderBy(h => h.Key).Select(h => new Dictionary<string, object>
+                {
+                    [s["date"]] = Day(h.Key), [s["hours"]] = h.Value
+                })
+            })
+        });
+
+        // The action takes one text, which holds another text of the same name.
+        string Wrapped(string text) => JsonSerializer.Serialize(new Dictionary<string, string> { [s["text"]] = text });
+
+        // Sent once only. Trying again could save twice, so the caller looks at the timesheet instead.
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"{Root}/{_bc.Timesheets.Name}({Uri.EscapeDataString(Quoted(timesheetNo))})/NAV.{s.Name}")
+        {
+            Content = new StringContent(Wrapped(Wrapped(week)), Encoding.UTF8, "application/json")
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await TokenAsync(ct));
+        using var response = await SendAsync(request, "Business Central", ct);
+        if (response.IsSuccessStatusCode) return;
+
+        throw new UserFacingException(response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+            ? "Business Central did not allow the app to save. The Entra app needs permission to change timesheets."
+            : $"Business Central refused ({(int)response.StatusCode}). {await ReasonAsync(response, ct)}".TrimEnd());
+    }
+
+    /// <summary>Business Central's own words, because only they say which line it did not accept.</summary>
+    private static async Task<string> ReasonAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            using var body = await ParseAsync(response, "Business Central", ct);
+            var text = Json.Get(body.RootElement, "error") is { } error ? Json.Text(error, "message") ?? "" : "";
+            text = text.Split("CorrelationId")[0].Trim();
+            return text.Length <= 300 ? text : text[..300] + "…";
+        }
+        catch (UserFacingException) { return ""; }
+    }
+
+    private async Task<List<JsonElement>> ByDevOpsIdAsync(BcService service, IEnumerable<int> ids, CancellationToken ct)
+    {
+        var rows = new List<JsonElement>();
+        foreach (var batch in ids.Where(id => id > 0).Distinct().Chunk(FilterBatch))
+            rows.AddRange(await ReadAsync(service, AnyOf(service["DevOps ID"], batch.Select(id => $"{id}")), ct));
+        return rows;
+    }
+
+    private async Task<Dictionary<string, (string Name, bool Open)>> ProjectsAsync(IEnumerable<string> numbers, CancellationToken ct)
+    {
+        var p = _bc.Projects;
         var projects = new Dictionary<string, (string Name, bool Open)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var batch in usable.Select(t => Json.Text(t, k["project"])!).Distinct(StringComparer.OrdinalIgnoreCase).Chunk(FilterBatch))
+        foreach (var batch in numbers.Distinct(StringComparer.OrdinalIgnoreCase).Chunk(FilterBatch))
             foreach (var row in await ReadAsync(p, AnyOf(p["number"], batch.Select(Quoted)), ct))
                 if (Json.Text(row, p["number"]) is { } no)
                     projects[no] = (Json.Text(row, p["name"]) ?? no,
                         IsBlank(Json.Text(row, p["blocked"])) && Same(Json.Text(row, p["status"]), "Open"));
+        return projects;
+    }
 
-        return usable.Select(t =>
+    private List<BcTask> ToTasks(IEnumerable<JsonElement> rows, Dictionary<string, (string Name, bool Open)> projects)
+    {
+        var k = _bc.Tasks;
+        return rows.Where(t => Json.Text(t, k["project"]) != null && Json.Text(t, k["number"]) != null).Select(t =>
         {
             var project = Json.Text(t, k["project"])!;
             var (name, open) = projects.GetValueOrDefault(project, (project, false));
@@ -168,6 +319,10 @@ public sealed class BcClient(HttpClient http, BcOptions options, BcTokenCache ca
     }
 
     // ---------------- plumbing ----------------
+
+    private string Root =>
+        $"https://{Host}/v2.0/{Uri.EscapeDataString(options.TenantId)}/{Uri.EscapeDataString(options.Environment)}" +
+        $"/ODataV4/Company('{Uri.EscapeDataString(options.Company.Replace("'", "''"))}')";
 
     /// <summary>For answers the report can do without.</summary>
     private async Task<List<JsonElement>?> TryReadAsync(BcService service, string filter, CancellationToken ct)
@@ -179,9 +334,7 @@ public sealed class BcClient(HttpClient http, BcOptions options, BcTokenCache ca
     private async Task<List<JsonElement>> ReadAsync(BcService service, string filter, CancellationToken ct)
     {
         var rows = new List<JsonElement>();
-        var company = Uri.EscapeDataString(options.Company.Replace("'", "''"));
-        var next = new Uri($"https://{Host}/v2.0/{Uri.EscapeDataString(options.TenantId)}/{Uri.EscapeDataString(options.Environment)}" +
-                           $"/ODataV4/Company('{company}')/{service.Name}?$select={service.AllFields}&$filter={Uri.EscapeDataString(filter)}");
+        var next = new Uri($"{Root}/{service.Name}?$select={service.AllFields}&$filter={Uri.EscapeDataString(filter)}");
 
         // Fields are always named, because some records, such as employees, hold very private details.
         // A long answer comes in pages.

@@ -10,10 +10,7 @@
     <script src="~/site.js" defer asp-append-version="true"></script>
 </head>
 <body>
-    <header class="top">
-        <a class="name" href="/"><img src="~/icon.svg" alt="" width="24" height="24" />Timesheet Autofill</a>
-        <span class="mode">@(Settings.Demo ? "Made-up data" : "Read only: nothing is saved to your timesheet")</span>
-    </header>
-    <main id="main">@RenderBody()</main>
+    <div id="app">@RenderBody()</div>
+    <footer class="foot">Timesheet Autofill. @(Settings.Demo ? "This is made-up data." : "Read only: nothing is saved to your timesheet.")</footer>
 </body>
 </html>

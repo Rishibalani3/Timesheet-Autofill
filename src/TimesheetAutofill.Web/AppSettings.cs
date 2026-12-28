@@ -96,6 +96,14 @@ public sealed partial record AppSettings(
                 Required("BC_TENANT_ID"), Required("BC_ENVIRONMENT"), Required("BC_COMPANY"),
                 Required("BC_CLIENT_ID"), Required("BC_CLIENT_SECRET"), Required("BC_EMPLOYEE_NO"),
                 BcServices.Load(Service));
+            if (Get("BC_SAVE_TO") is { } saveTo)
+            {
+                bc = bc with { SaveTo = saveTo, Saving = BcServices.LoadSaving(Service) };
+                if (bc.Services.Lines?.Has("type") == false)
+                    problems.Add("BC_SERVICE_LINES must also name the fields for type, notes and absence code when BC_SAVE_TO is set. " +
+                                 "Without them, a save would erase what is in them.");
+            }
+
             if (bc.TenantId != "" && !TenantName().IsMatch(bc.TenantId))
                 problems.Add("BC_TENANT_ID must be the tenant's ID or domain, not a web address.");
 
@@ -104,7 +112,10 @@ public sealed partial record AppSettings(
                 Required("DEVOPS_PAT"),
                 Names("DEVOPS_TASK_ESTIMATE_FIELDS", StandardEstimate),
                 Names("DEVOPS_BUG_ESTIMATE_FIELDS", StandardEstimate),
-                sourceOf?.Invoke("DEVOPS_PAT") ?? "the settings");
+                sourceOf?.Invoke("DEVOPS_PAT") ?? "the settings")
+            {
+                CompletedFields = Names("DEVOPS_COMPLETED_FIELDS")
+            };
         }
 
         if (problems.Count > 0) throw new UserFacingException(string.Join(Environment.NewLine, problems));

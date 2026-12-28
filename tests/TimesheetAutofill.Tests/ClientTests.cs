@@ -9,16 +9,18 @@ namespace TimesheetAutofill.Tests;
 public sealed class FakeServer(params (string Path, HttpStatusCode Status, string Body)[] answers) : HttpMessageHandler
 {
     public List<string> Asked { get; } = [];
+    public string? LastBody { get; private set; }
 
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var url = Uri.UnescapeDataString(request.RequestUri!.PathAndQuery);
         lock (Asked) Asked.Add($"{request.Method} {url}");
         var (_, status, body) = answers.First(a => url.Contains(a.Path));
-        return Task.FromResult(new HttpResponseMessage(status)
+        if (request.Content is not null) LastBody = await request.Content.ReadAsStringAsync(ct);
+        return new HttpResponseMessage(status)
         {
             Content = new StringContent(body, Encoding.UTF8, body.StartsWith('<') ? "text/html" : "application/json")
-        });
+        };
     }
 }
 
@@ -40,6 +42,9 @@ public class BcClientTests
         ["BC_SERVICE_HOLIDAYS"] = "Holidays: Code, Date",
         ["BC_SERVICE_WORKING_HOURS"] = "DayLengths: Zone, Length"
     };
+
+    public const string AllLineNames = "Lines: Sheet, Line, Status, Description, Project, Task, Kind, LongText, Absence";
+    public const string SaveNames = "Post: json, no, rows, Line, Kind, Text, LongText, Project, Task, Absence, days, Date, Hours";
 
     private static readonly BcServices Names = BcServices.Load((name, words) => new BcService(Settings[name], words));
 
@@ -79,6 +84,72 @@ public class BcClientTests
         Assert.Contains(reason, await ErrorAsync(() => bc.GetWeeksAsync(new(2026, 12, 1), new(2026, 12, 8), default)));
     }
 
+    [Theory]
+    [InlineData("Projects: No, Description, Blocked, Status", 1)]
+    [InlineData("Projects: No, Description, Blocked, Status, EpicId", 2)]
+    public async Task Projects_are_found_by_story_and_by_epic_when_its_field_is_set(string setting, int found)
+    {
+        var server = new FakeServer(Ok("/oauth2/", """{"access_token":"t","expires_in":3600}"""),
+            Ok("/Tasks?", """{"value":[{"Project":"P1","TaskNo":"00100","Name":"Story","Kind":"Begin-Total","DevOpsId":70}]}"""),
+            Ok("EpicId eq", """{"value":[{"No":"P2","Description":"Stock","Status":"Open","EpicId":90}]}"""),
+            Ok("/Projects?", """{"value":[{"No":"P1","Description":"Portal","Status":"Open"}]}"""));
+        var names = BcServices.Load((name, words) => new BcService(name == "BC_SERVICE_PROJECTS" ? setting : Settings[name], words));
+        var bc = new BcClient(new HttpClient(server), new BcOptions("tenant", "Test", "X", "id", "secret", "E1", names), new BcTokenCache(), TimeProvider.System);
+
+        LinkedProject[] both = [new(70, "P1", "Portal"), new(90, "P2", "Stock")];
+        Assert.Equal(both.Take(found), await bc.GetProjectsAsync([70, 90], default));
+    }
+
+    private static (BcClient, FakeServer) Saver(string environment, string saveTo, params (string, HttpStatusCode, string)[] answers)
+    {
+        var server = new FakeServer([.. answers, Ok("/oauth2/", """{"access_token":"t","expires_in":3600}"""), Ok("/People?", Me), Ok("/Sheets?", Sheets)]);
+        var names = BcServices.Load((name, words) => new BcService(name == "BC_SERVICE_LINES" ? AllLineNames : Settings[name], words));
+        return (new BcClient(new HttpClient(server), new BcOptions("tenant", environment, "X", "id", "secret", "E1", names)
+            { SaveTo = saveTo, Saving = BcServices.LoadSaving((_, words) => new BcService(SaveNames, words)) },
+            new BcTokenCache(), TimeProvider.System), server);
+    }
+
+    [Fact]
+    public async Task A_save_sends_every_field_in_the_form_business_central_expects()
+    {
+        var (bc, server) = Saver("Test", "test", Ok("/Sheets('TS1')/NAV.Post", """{"value":"ok"}"""),
+            Ok("/Lines?", """{"value":[{"Sheet":"TS1","Line":10000,"Status":"Open","Kind":"Project","Description":"Dev","LongText":"Tue: a \"b\"","Project":"P1","Task":"10","Absence":""}]}"""),
+            Ok("/LineHours?", """{"value":[{"Sheet":"TS1","Line":10000,"Date":"2026-12-01","Hours":3.5},{"Sheet":"TS1","Line":10000,"Date":"2026-12-02","Hours":0}]}"""));
+        await bc.GetWeeksAsync(new(2026, 12, 1), new(2026, 12, 8), default);
+        await bc.SaveAsync("TS1", await bc.GetLinesAsync("TS1", default), default);
+
+        var outer = System.Text.Json.JsonDocument.Parse(server.LastBody!).RootElement.GetProperty("json").GetString()!;
+        var inner = System.Text.Json.JsonDocument.Parse(outer).RootElement.GetProperty("json").GetString()!;
+        var sent = System.Text.Json.Nodes.JsonNode.Parse(inner);
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(sent, System.Text.Json.Nodes.JsonNode.Parse("""
+            {"no":"TS1","rows":[{"Line":"10000","Kind":"Project","Text":"Dev","LongText":"Tue: a \"b\"","Project":"P1","Task":"10","Absence":"",
+              "days":[{"Date":"2026-12-01","Hours":3.5},{"Date":"2026-12-02","Hours":0}]}]}
+            """)), inner);
+    }
+
+    [Theory]
+    [InlineData("Production", "Production")]
+    [InlineData("Live", "Test")]
+    public async Task Nothing_is_sent_to_an_environment_that_is_not_allowed(string environment, string saveTo)
+    {
+        var (bc, server) = Saver(environment, saveTo);
+        await bc.GetWeeksAsync(new(2026, 12, 1), new(2026, 12, 8), default);
+        Assert.NotNull(bc.CannotSave);
+        await ErrorAsync(() => bc.SaveAsync("TS1", [], default));
+        Assert.DoesNotContain(server.Asked, a => a.Contains("NAV."));
+    }
+
+    [Fact]
+    public async Task A_refused_save_gives_the_reason_and_is_never_repeated()
+    {
+        var (bc, server) = Saver("Test", "Test",
+            ("NAV.Post", HttpStatusCode.ServiceUnavailable, """{"error":{"message":"Project P1 is closed.  CorrelationId:  abc."}}"""));
+        Assert.Contains("someone else", await ErrorAsync(() => bc.SaveAsync("TS1", [], default)));
+        await bc.GetWeeksAsync(new(2026, 12, 1), new(2026, 12, 8), default);
+        Assert.EndsWith("Project P1 is closed.", await ErrorAsync(() => bc.SaveAsync("TS1", [], default)));
+        Assert.Single(server.Asked, a => a.Contains("NAV."));
+    }
+
     [Fact]
     public async Task Another_persons_timesheet_is_refused()
     {
@@ -86,12 +157,12 @@ public class BcClientTests
         Assert.Contains("someone else", await ErrorAsync(() => bc.GetWeeksAsync(new(2026, 12, 1), new(2026, 12, 8), default)));
 
         // Nor can one be opened by its number alone.
-        Assert.Contains("someone else", await ErrorAsync(() => bc.GetEntriesAsync("TS1", default)));
+        Assert.Contains("someone else", await ErrorAsync(() => bc.GetLinesAsync("TS1", default)));
         Assert.DoesNotContain(server.Asked, a => a.Contains("/Lines?"));
     }
 
     [Fact]
-    public async Task Entries_join_lines_to_their_hours_and_keep_leave()
+    public async Task Lines_are_joined_to_their_hours_and_leave_is_kept()
     {
         var (bc, server) = Bc(
             Ok("/Sheets?", Sheets),
@@ -105,12 +176,30 @@ public class BcClientTests
                 """));
 
         var week = Assert.Single(await bc.GetWeeksAsync(new(2026, 12, 1), new(2026, 12, 8), default));
-        Assert.Equal(
-            [new(new(2026, 12, 1), "P1", "10", 3.5m, LineStatus.Submitted, "Build"),
-             new DayEntry(new(2026, 12, 2), "", "", 4, LineStatus.Open, "Vacation")],
-            await bc.GetEntriesAsync(week.TimesheetNo, default));
+        var lines = await bc.GetLinesAsync(week.TimesheetNo, default);
+        Assert.Equal([("P1", "10", "Build", LineStatus.Submitted), ("", "", "Vacation", LineStatus.Open)],
+            lines.Select(l => (l.ProjectNo, l.TaskNo, l.Description!, l.Status)));
+        Assert.Equal((3.5m, 0m, 4m), (lines[0].On(new(2026, 12, 1)), lines[0].On(new(2026, 12, 2)), lines[1].On(new(2026, 12, 2))));
         Assert.Contains(server.Asked, a => a.Contains("Resource eq 'R1' and FirstDay le 2026-12-08 and LastDay ge 2026-12-01"));
         Assert.All(server.Asked, a => Assert.True(a.StartsWith("GET") || a.Contains("/oauth2/")));
+    }
+
+    [Fact]
+    public async Task Names_are_read_one_project_at_a_time_and_leave_needs_none()
+    {
+        SheetLine Line(string project, string task) => new("TS1", project, task, null, LineStatus.Open, new Dictionary<DateOnly, decimal>());
+        var (bc, server) = Bc(
+            Ok("/Tasks?", """{"value":[{"Project":"P1","TaskNo":"10","Name":"Meetings","Kind":"Posting"}]}"""),
+            Ok("/Projects?", """{"value":[{"No":"P1","Description":"Portal","Status":"Open"},{"No":"P2","Description":"Stock","Status":"Completed"}]}"""));
+
+        var names = await bc.GetNamesAsync([Line("P1", "10"), Line("P1", "11"), Line("P2", "20"), Line("", "")], default);
+        Assert.Equal("Stock", names!.Projects["p2"]);
+        Assert.Contains(names.Tasks, t => t == new BcTask(0, "P1", "Portal", "10", "Meetings"));
+        Assert.Contains(server.Asked, a => a.EndsWith("Project eq 'P1' and (TaskNo eq '10' or TaskNo eq '11')"));
+        Assert.Contains(server.Asked, a => a.EndsWith("Project eq 'P2' and (TaskNo eq '20')"));
+
+        var (refused, _) = Bc(("/Projects?", HttpStatusCode.Forbidden, "{}"));
+        Assert.Null(await refused.GetNamesAsync([Line("P1", "10")], default));
     }
 
     [Fact]
@@ -197,15 +286,37 @@ public class DevOpsClientTests
 
     private static (string, HttpStatusCode, string) Ok(string path, string body) => (path, HttpStatusCode.OK, body);
 
-    private static Task<DevOpsActivity> RunAsync(FakeServer server) =>
-        new DevOpsClient(new HttpClient(server), new DevOpsOptions("org", "pat", ["Custom.Hours"], ["Custom.BugHours"]))
+    private static readonly (string, HttpStatusCode, string) Fields = Ok("/fields?", """
+        {"value":[{"name":"Completed Work","referenceName":"Microsoft.VSTS.Scheduling.CompletedWork","type":"double"},
+                  {"name":"Estimated hours to complete","referenceName":"Custom.Left","type":"double"},
+                  {"name":"Completed Work Date","referenceName":"Custom.Date","type":"dateTime"},
+                  {"name":"Completed Hours","referenceName":"Custom.Done","type":"double"}]}
+        """);
+
+    private static Task<DevOpsActivity> RunAsync(params (string, HttpStatusCode, string)[] answers) =>
+        new DevOpsClient(new HttpClient(new FakeServer([.. answers, Fields])), new DevOpsOptions("org", "pat", ["Custom.Hours"], ["Custom.BugHours"]))
             .GetActivityAsync("me@x.com", new(2026, 12, 14), new(2026, 12, 18),
                 TimeZoneInfo.FindSystemTimeZoneById("America/Toronto"), default);
 
     [Fact]
+    public async Task Parents_are_followed_to_the_top_and_shared_ones_are_read_once()
+    {
+        var server = new FakeServer(
+            Ok("ids=1,2,3&", """{"value":[{"id":1,"fields":{"System.Parent":10}},{"id":2,"fields":{"System.Parent":10}},{"id":3,"fields":{}}]}"""),
+            Ok("ids=10&", """{"value":[{"id":10,"fields":{"System.Parent":100}}]}"""),
+            Ok("ids=100&", """{"value":[{"id":100,"fields":{}}]}"""));
+
+        var parents = await new DevOpsClient(new HttpClient(server), new DevOpsOptions("org", "pat", [], [])).GetParentsAsync([1, 2, 3], default);
+        Assert.Equal([10, 100], parents[1]);
+        Assert.Equal([10, 100], parents[2]);
+        Assert.Empty(parents[3]);
+        Assert.Equal(3, server.Asked.Count);
+    }
+
+    [Fact]
     public async Task Only_my_updates_and_my_commits_count_on_my_local_day()
     {
-        var activity = await RunAsync(new FakeServer(
+        var activity = await RunAsync(
             Ok("/wiql", """{"workItems":[{"id":1}]}"""),
             // Created by me on the 14th, updated by me at 21:00 Toronto time on the 15th, then by someone else.
             Ok("/workItems/1/updates", """
@@ -226,25 +337,88 @@ public class DevOpsClientTests
                   {"id":1,"fields":{"System.WorkItemType":"Task","System.Title":"T1","Custom.Hours":12}},
                   {"id":2,"fields":{"System.WorkItemType":"Bug","System.Title":"B2","Custom.BugHours":"4.5"}},
                   null]}
-                """)));
+                """));
 
         var day = Assert.Single(activity.ByDay);
         Assert.Equal(new DateOnly(2026, 12, 15), day.Key);
         Assert.Equal(
             [new(1, "T1", 12, Evidence.TaskUpdate | Evidence.Commit), new WorkedTask(2, "B2", 4.5m, Evidence.Commit)], day.Value);
-        Assert.Contains("Two", Assert.Single(activity.Warnings));
+        Assert.Contains("Two", activity.Warnings[0]);
     }
 
     [Fact]
-    public async Task Missing_estimates_are_pointed_out()
+    public async Task Completed_hours_are_read_for_each_day_i_entered_them()
     {
-        var activity = await RunAsync(new FakeServer(
+        static string Update(int rev, string who, string day, string hours) =>
+            $$$"""{"rev":{{{rev}}},"revisedBy":{"uniqueName":"{{{who}}}@x.com"},"fields":{"System.ChangedDate":{"newValue":"2026-12-{{{day}}}T15:00:00Z"},{{{hours}}}}}""";
+
+        var activity = await RunAsync(
+            Ok("/wiql", """{"workItems":[{"id":1},{"id":2}]}"""),
+            Ok("/workItems/1/updates", $$"""
+                {"value":[{{Update(1, "me", "14", "\"Custom.Done\":{\"newValue\":2}")}},
+                          {{Update(2, "me", "15", "\"Custom.Done\":{\"oldValue\":2,\"newValue\":6}")}},
+                          {{Update(3, "me", "15", "\"Custom.Done\":{\"oldValue\":6,\"newValue\":5}")}},
+                          {{Update(4, "other", "16", "\"Custom.Done\":{\"oldValue\":5,\"newValue\":9}")}}]}
+                """),
+            Ok("/workItems/2/updates", $$"""{"value":[{{Update(2, "me", "16", "\"Microsoft.VSTS.Scheduling.CompletedWork\":{\"newValue\":1.5}")}}]}"""),
+            Ok("/commits", """{"value":[]}"""),
+            Ok("/repositories?", Repositories),
+            Ok("/workitems?ids", """
+                {"value":[{"id":1,"fields":{"System.WorkItemType":"Task","System.Title":"T1","Custom.Done":9,"Custom.Hours":4}},
+                          {"id":2,"fields":{"System.WorkItemType":"Bug","System.Title":"B2","Microsoft.VSTS.Scheduling.CompletedWork":1.5}}]}
+                """));
+
+        Assert.Empty(activity.Warnings);
+        Assert.Equal(
+            [(14, 1, 9m, 2m), (15, 1, 9m, 3m), (16, 2, 1.5m, 1.5m)],
+            activity.ByDay.OrderBy(d => d.Key).SelectMany(d => d.Value.Select(t => (d.Key.Day, t.Id, t.CompletedHours, t.CompletedThatDay))));
+    }
+
+    [Theory]
+    [InlineData("Dev Completed", 6)]
+    [InlineData("Percent completed", 2)]
+    [InlineData("Completed Date", 2)]
+    public async Task A_field_for_completed_hours_is_recognised_by_its_name(string name, int hours)
+    {
+        var activity = await RunAsync(
+            Ok("/fields?", $$"""{"value":[{"name":"Completed by QA","referenceName":"Custom.Qa","type":"double"},{"name":"{{name}}","referenceName":"Custom.X","type":"double"}]}"""),
+            Ok("/wiql", """{"workItems":[{"id":1}]}"""), Ok("/updates", """{"value":[]}"""), Ok("/commits", """{"value":[]}"""), Ok("/repositories?", Repositories),
+            Ok("/workitems?ids", """
+                {"value":[{"id":1,"fields":{"System.WorkItemType":"Task","System.Title":"T","System.AssignedTo":{"uniqueName":"me@x.com"},"Custom.X":6,"Custom.Qa":2}}]}
+                """));
+        Assert.Equal(hours, Assert.Single(activity.Assigned).CompletedHours);
+    }
+
+    [Fact]
+    public async Task Tasks_assigned_to_me_with_no_work_by_me_are_given_separately()
+    {
+        var activity = await RunAsync(
+            Ok("/wiql", """{"workItems":[{"id":1},{"id":2},{"id":3}]}"""),
+            Ok("/updates", """{"value":[]}"""),
+            Ok("/commits", """{"value":[]}"""),
+            Ok("/repositories?", Repositories),
+            Ok("/workitems?ids", """
+                {"value":[
+                  {"id":1,"fields":{"System.WorkItemType":"Task","System.Title":"T1","System.State":"New","System.AssignedTo":{"uniqueName":"Me@x.com"},"Custom.Hours":3}},
+                  {"id":2,"fields":{"System.WorkItemType":"Task","System.Title":"T2","System.State":"New","System.AssignedTo":{"uniqueName":"other@x.com"}}},
+                  {"id":3,"fields":{"System.WorkItemType":"Task","System.Title":"T3","System.State":"Removed","System.AssignedTo":{"uniqueName":"me@x.com"}}}]}
+                """));
+
+        Assert.Empty(activity.ByDay);
+        Assert.Equal(new WorkedTask(1, "T1", 3, Evidence.None), Assert.Single(activity.Assigned));
+    }
+
+    [Fact]
+    public async Task Missing_hours_are_pointed_out()
+    {
+        var activity = await RunAsync(
             Ok("/wiql", """{"workItems":[]}"""),
             Ok("/commits", """{"value":[{"author":{"email":"me@x.com","date":"2026-12-15T15:00:00Z"},"comment":"#1"}]}"""),
             Ok("/repositories?", Repositories),
-            Ok("/workitems?ids", """{"value":[{"id":1,"fields":{"System.WorkItemType":"Task","System.Title":"T1"}}]}""")));
+            Ok("/workitems?ids", """{"value":[{"id":1,"fields":{"System.WorkItemType":"Task","System.Title":"T1"}}]}"""));
 
-        Assert.Contains("DEVOPS_TASK_ESTIMATE_FIELDS", Assert.Single(activity.Warnings));
+        Assert.Contains("DEVOPS_COMPLETED_FIELDS", activity.Warnings[0]);
+        Assert.Contains("DEVOPS_TASK_ESTIMATE_FIELDS", activity.Warnings[1]);
     }
 
     private static async Task<string> RefusalAsync(string pat, params (string, HttpStatusCode, string)[] answers)
@@ -272,7 +446,7 @@ public class DevOpsClientTests
     [Fact]
     public async Task A_token_that_may_not_read_code_is_told_apart()
     {
-        var error = await RefusalAsync(Pat, Ok("/wiql", """{"workItems":[]}"""), ("/repositories?", HttpStatusCode.Forbidden, "{}"));
+        var error = await RefusalAsync(Pat, Fields, Ok("/wiql", """{"workItems":[]}"""), ("/repositories?", HttpStatusCode.Forbidden, "{}"));
         Assert.Contains("code repositories (status 403)", error);
         Assert.Contains("Code (Read)", error);
     }

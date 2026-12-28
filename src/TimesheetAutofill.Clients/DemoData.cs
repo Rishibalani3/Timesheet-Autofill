@@ -3,74 +3,130 @@ using TimesheetAutofill.Core;
 namespace TimesheetAutofill.Clients;
 
 /// <summary>
-/// Made-up data for trying the app with no accounts (DEMO_MODE=true). Covers last week, one
-/// situation per day. Nothing here connects to anything.
+/// Made-up data for trying the app with no accounts (DEMO_MODE=true). Covers last week and the
+/// days of this week so far. Nothing here connects to anything, and what is saved is gone when the app closes.
 /// </summary>
 public sealed class DemoData(TimeProvider clock) : ITimesheetSource, IActivitySource
 {
     private const string Email = "demo@example.com";
 
-    private DateOnly Monday => Period.Default(DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime)).From;
+    private static readonly BcTask[] Tasks =
+    [
+        new(0, "P100", "Harbour Portal", "1000", "Meetings"),
+        new(0, "P100", "Harbour Portal", "1005", "Development"),
+        new(2391, "P100", "Harbour Portal", "1010", "Reset password by email"),
+        new(2425, "P100", "Harbour Portal", "1020", "Speed up the order search"),
+        new(2431, "P100", "Harbour Portal", "1030", "Fix wrong tax on returns"),
+        new(2440, "P100", "Harbour Portal", "1040", "Review the delivery screen"),
+        new(2402, "P200", "Northwind Stock", "2010", "Import count sheets"),
+        new(2417, "P200", "Northwind Stock", "2020", "Show count differences"),
+        new(2436, "P200", "Northwind Stock", "2030", "Write the stock count guide")
+    ];
+
+    private readonly Dictionary<string, IReadOnlyList<SheetLine>> _saved = [];
+
+    private DateOnly Today => DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime);
+    private DateOnly ThisWeek => Period.Monday(Today);
+    private DateOnly LastWeek => ThisWeek.AddDays(-7);
 
     public Task<EmployeeInfo> GetEmployeeAsync(CancellationToken ct) =>
         Task.FromResult(new EmployeeInfo("DEMO", Email, "UTC", 8));
 
     public Task<string?> GetAccountEmailAsync(CancellationToken ct) => Task.FromResult<string?>(Email);
 
-    /// <summary>Friday is the holiday. The calendar's other date keeps the year from looking unread.</summary>
+    /// <summary>This Friday is the holiday. The other dates keep the years from looking unread.</summary>
     public Task<IReadOnlySet<DateOnly>?> GetHolidaysAsync(DateOnly from, DateOnly to, CancellationToken ct) =>
         Task.FromResult<IReadOnlySet<DateOnly>?>(new HashSet<DateOnly>
         {
-            Monday.AddDays(4), new(Monday.Year, 1, 1), new(Monday.AddDays(14).Year, 1, 1)
+            ThisWeek.AddDays(4), new(from.Year, 1, 1), new(to.Year, 1, 1)
         });
 
     public Task<IReadOnlyList<WeekSheet>> GetWeeksAsync(DateOnly from, DateOnly to, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<WeekSheet>>(
-        [
-            new("DEMO-0", Monday.AddDays(-7), Monday.AddDays(-1)),
-            new("DEMO-1", Monday, Monday.AddDays(6)),
-            new("DEMO-2", Monday.AddDays(7), Monday.AddDays(13))
-        ]);
+            [new("DEMO-1", LastWeek, LastWeek.AddDays(6)), new("DEMO-2", ThisWeek, ThisWeek.AddDays(6))]);
 
-    public Task<IReadOnlyList<DayEntry>> GetEntriesAsync(string timesheetNo, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<DayEntry>>(timesheetNo switch
+    public string? CannotSave => null;
+    public bool KnowsProjectLinks => true;
+
+    public async Task SaveAsync(string timesheetNo, IReadOnlyList<SheetLine> openLines, CancellationToken ct)
+    {
+        var lines = (await GetLinesAsync(timesheetNo, ct)).Where(l => l.Status != LineStatus.Open).ToList();
+        var next = Math.Max(lines.Concat(openLines).Max(l => l.LineNo), 0);
+        _saved[timesheetNo] = [.. lines, .. openLines.Select(l => l.LineNo == 0 ? l with { LineNo = next += 10000 } : l)];
+    }
+
+    public Task<IReadOnlyList<BcTask>> GetProjectTasksAsync(IReadOnlyCollection<string> projectNos, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<BcTask>>(Tasks.Where(t => projectNos.Contains(t.ProjectNo)).ToList());
+
+    public Task<IReadOnlyList<SheetLine>> GetLinesAsync(string timesheetNo, CancellationToken ct)
+    {
+        if (_saved.TryGetValue(timesheetNo, out var saved)) return Task.FromResult(saved);
+        var number = 0;
+        var start = timesheetNo == "DEMO-1" ? LastWeek : ThisWeek;
+
+        // Only days that have come, so that a demo on a Monday does not show hours for Friday.
+        SheetLine Line(string project, string task, string text, LineStatus status, params decimal[] week)
         {
-            "DEMO-0" =>
+            var hours = week.Select((h, i) => (Date: start.AddDays(i), Hours: h))
+                .Where(d => d.Hours > 0 && d.Date <= Today).ToDictionary(d => d.Date, d => d.Hours);
+            return new(timesheetNo, project, task, Tasks.First(t => t.TaskNo == task).TaskName, status, hours)
+            {
+                LineNo = number += 10000, Type = SheetLine.ProjectType,
+                Notes = hours.Keys.Aggregate((string?)null, (notes, day) => DayNotes.With(notes, day, text))
+            };
+        }
+
+        return Task.FromResult<IReadOnlyList<SheetLine>>(timesheetNo == "DEMO-1"
+            ?
             [
-                new(Monday.AddDays(-4), "P200", "2010", 2, LineStatus.Approved, "Add barcode scan"),
-                new(Monday.AddDays(-4), "P200", "2020", 4, LineStatus.Approved, "Import stock list")
-            ],
-            "DEMO-1" =>
+                Line("P100", "1010", "#2391 Reset password by email", LineStatus.Approved, 6, 8, 2),
+                Line("P100", "1000", "Sprint planning and review", LineStatus.Approved, 2, 0, 0, 0, 1),
+                Line("P200", "2010", "#2402 Import count sheets", LineStatus.Submitted, 0, 0, 6, 8, 3)
+            ]
+            :
             [
-                new(Monday.AddDays(1), "P100", "1010", 3, LineStatus.Open, "Build order page"),
-                new(Monday.AddDays(2), "P100", "1030", 6, LineStatus.Submitted, "Sprint planning")
-            ],
-            _ => []
-        });
+                Line("P100", "1000", "Daily stand-ups", LineStatus.Submitted, 1),
+                Line("P200", "2010", "#2402 Import count sheets", LineStatus.Submitted, 7),
+                Line("P200", "2020", "#2417 Show count differences", LineStatus.Open, 0, 4)
+            ]);
+    }
+
+    public Task<LineNames?> GetNamesAsync(IReadOnlyCollection<SheetLine> lines, CancellationToken ct) =>
+        Task.FromResult<LineNames?>(new LineNames(
+            Tasks.DistinctBy(t => t.ProjectNo).ToDictionary(t => t.ProjectNo, t => t.ProjectName), Tasks));
 
     public Task<IReadOnlyList<BcTask>> GetTasksAsync(IReadOnlyCollection<int> devOpsIds, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<BcTask>>(
-        [
-            new(101, "P100", "Customer portal", "1010", "Build order page"),
-            new(102, "P100", "Customer portal", "1020", "Fix invoice total"),
-            new(103, "P200", "Warehouse app", "2010", "Add barcode scan"),
-            new(105, "P200", "Warehouse app", "2020", "Import stock list")
-        ]);
+        Task.FromResult<IReadOnlyList<BcTask>>(Tasks.Where(t => devOpsIds.Contains(t.DevOpsId)).ToList());
+
+    public Task<IReadOnlyList<LinkedProject>> GetProjectsAsync(IReadOnlyCollection<int> devOpsIds, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<LinkedProject>>(devOpsIds.Contains(2300) ? [new(2300, "P100", "Harbour Portal")] : []);
+
+    public Task<IReadOnlyDictionary<int, IReadOnlyList<int>>> GetParentsAsync(IReadOnlyCollection<int> ids, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<int, IReadOnlyList<int>>>(ids.ToDictionary(id => id, _ => (IReadOnlyList<int>)[2300]));
 
     public Task<DevOpsActivity> GetActivityAsync(
         string email, DateOnly from, DateOnly to, TimeZoneInfo zone, CancellationToken ct)
     {
-        var order = new WorkedTask(101, "Build order page", 12, Evidence.TaskUpdate | Evidence.Commit);
-        var invoice = new WorkedTask(102, "Fix invoice total", 4, Evidence.TaskUpdate);
-        var barcode = new WorkedTask(103, "Add barcode scan", 6, Evidence.Commit);
-        var stock = new WorkedTask(105, "Import stock list", 4, Evidence.TaskUpdate);
-        var unsynced = new WorkedTask(104, "Try new report layout", 2, Evidence.TaskUpdate);
-
-        return Task.FromResult(new DevOpsActivity(new Dictionary<DateOnly, IReadOnlyList<WorkedTask>>
+        var days = new Dictionary<DateOnly, IReadOnlyList<WorkedTask>>
         {
-            [Monday] = [order, invoice],
-            [Monday.AddDays(1)] = [order, barcode, unsynced, stock],
-            [Monday.AddDays(2)] = [invoice]
-        }, []));
+            [LastWeek] = [new(2391, "Reset password by email", 16, Evidence.Commit) { CompletedHours = 16 }],
+            [LastWeek.AddDays(4)] = [new(2436, "Write the stock count guide", 3, Evidence.TaskUpdate)],
+            [ThisWeek.AddDays(1)] =
+            [
+                new(2417, "Show count differences", 10, Evidence.TaskUpdate) { CompletedHours = 9, CompletedThatDay = 4 },
+                new(2436, "Write the stock count guide", 3, Evidence.TaskUpdate),
+                new(2444, "Try a new chart library", 2, Evidence.TaskUpdate) { CompletedHours = 2.5m, CompletedThatDay = 2.5m }
+            ],
+            [ThisWeek.AddDays(2)] =
+            [
+                new(2417, "Show count differences", 10, Evidence.TaskUpdate) { CompletedHours = 9, CompletedThatDay = 5 },
+                new(2425, "Speed up the order search", 6, Evidence.Commit)
+            ],
+            [ThisWeek.AddDays(3)] = [new(2431, "Fix wrong tax on returns", 4, Evidence.TaskUpdate | Evidence.Commit)]
+        };
+
+        return Task.FromResult(new DevOpsActivity(
+            days.Where(d => d.Key >= from && d.Key <= to).ToDictionary(d => d.Key, d => d.Value),
+            [new(2440, "Review the delivery screen", 0, Evidence.None)], []));
     }
 }

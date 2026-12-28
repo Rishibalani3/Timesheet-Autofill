@@ -1,20 +1,18 @@
 namespace TimesheetAutofill.Core;
 
+/// <summary>Which weeks can be opened. A week is named by its Monday.</summary>
 public static class Period
 {
-    /// <summary>Monday of last week to yesterday. Today is not finished, so it would always look short.</summary>
-    public static (DateOnly From, DateOnly To) Default(DateOnly today)
-    {
-        var sinceMonday = ((int)today.DayOfWeek + 6) % 7;
-        return (today.AddDays(-7 - sinceMonday), today.AddDays(-1));
-    }
+    public static DateOnly Monday(DateOnly date) => date.AddDays(-(((int)date.DayOfWeek + 6) % 7));
 
-    /// <summary>What is wrong with these dates, or null if they can be used.</summary>
-    public static string? Problem(DateOnly from, DateOnly to, DateOnly today)
+    /// <summary>The oldest week that can be opened: the one that has the same day last month.</summary>
+    public static DateOnly First(DateOnly today) => Monday(today.AddMonths(-1));
+
+    /// <summary>What is wrong with this week, or null if it can be opened.</summary>
+    public static string? Problem(DateOnly week, DateOnly today)
     {
-        if (to < from) return "The last day is before the first day.";
-        if (to > today) return "The period cannot include future dates.";
-        if (from < today.AddMonths(-1)) return "The period can start at most one month ago.";
+        if (week > Monday(today)) return "Future weeks cannot be opened.";
+        if (week < First(today)) return "Weeks more than a month old cannot be opened.";
         return null;
     }
 }

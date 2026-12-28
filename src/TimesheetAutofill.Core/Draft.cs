@@ -2,70 +2,228 @@ using System.Globalization;
 
 namespace TimesheetAutofill.Core;
 
-/// <summary>One suggestion, with the hours as they stand after any changes by the person.</summary>
-public sealed record DraftLine(Suggestion Suggestion, decimal Hours)
-{
-    public bool IsChanged => Hours != Suggestion.Hours;
-}
-
-public sealed record DraftDay(DayReport Report, IReadOnlyList<DraftLine> Lines)
-{
-    public DateOnly Date => Report.Date;
-    public decimal Drafted => Lines.Sum(l => l.Hours);
-
-    /// <summary>What is still missing once the draft is counted. Below zero when it goes over a full day.</summary>
-    public decimal Remaining => Report.Gap - Drafted;
-
-    public bool IsChanged => Lines.Count != Report.Suggestions.Count || Lines.Any(l => l.IsChanged);
-}
+/// <summary>Hours the person wants to add for one task on one day.</summary>
+public sealed record Addition(int TaskId, DateOnly Date, decimal Hours);
 
 /// <summary>
-/// The suggestions a person is correcting. Their value always wins: changing or removing one task
-/// never recalculates the others. Every change gives a new draft, so one being shown cannot change.
+/// What a person wants to add to one week. Nothing here changes a line that is already on the
+/// timesheet. Every change gives a new draft, so one being shown cannot change.
 /// </summary>
-public sealed record Draft(Guid Id, Report Report, IReadOnlyList<DraftDay> Days)
+/// <param name="Texts">Descriptions the person changed, by DevOps ID.</param>
+/// <param name="Targets">Project tasks for DevOps tasks that have none of their own, by DevOps ID.</param>
+public sealed record Draft(
+    Guid Id, WeekReport Week, IReadOnlyList<Addition> Additions, IReadOnlyDictionary<int, string> Texts,
+    IReadOnlyDictionary<int, BcTask> Targets)
 {
     public const decimal MaxHours = 24;
 
-    public static Draft From(Report report) =>
-        new(Guid.NewGuid(), report, report.Days.Select(Original).ToList());
+    /// <summary>Seven of these, one for each day, still fit on one line in Business Central.</summary>
+    public const int MaxText = 250;
 
-    public bool IsChanged => Days.Any(d => d.IsChanged);
+    /// <summary>The usual timesheet portal does not accept a shorter description.</summary>
+    private const int MinLetters = 5;
 
-    /// <summary>
-    /// Applies typed hours, keyed by day and DevOps ID. A value that cannot be used is reported and
-    /// the hours stay as they were, so one mistake does not lose the other changes.
-    /// </summary>
-    public (Draft Draft, IReadOnlyList<string> Problems) WithHours(IReadOnlyDictionary<(DateOnly, int), string> typed)
+    /// <param name="targets">Choices made in other weeks.</param>
+    public static Draft From(WeekReport week, IReadOnlyDictionary<int, BcTask>? targets = null) =>
+        new(Guid.NewGuid(), week, [], new Dictionary<int, string>(), targets ?? new Dictionary<int, BcTask>());
+
+    // ---------------- what it holds ----------------
+
+    public Offer? Offer(int taskId) => Week.Offers.FirstOrDefault(o => o.Task.Id == taskId);
+
+    /// <summary>Hours on a day, counting what is on the timesheet and what would be added.</summary>
+    public decimal Total(WeekDay day) => day.Logged + Additions.Where(a => a.Date == day.Date).Sum(a => a.Hours);
+
+    /// <summary>Hours a day still needs. Days that have not come yet need none.</summary>
+    public decimal Missing(WeekDay day) => day.State == DayState.Working ? Math.Max(0, day.Target - Total(day)) : 0;
+
+    public decimal Added(int taskId) => Additions.Where(a => a.TaskId == taskId).Sum(a => a.Hours);
+
+    /// <summary>The number comes first, so it survives when a long title is cut.</summary>
+    public string Text(int taskId)
     {
-        var problems = new List<string>();
-
-        DraftLine Change(DateOnly date, DraftLine line)
-        {
-            var id = line.Suggestion.Task.Id;
-            if (!typed.TryGetValue((date, id), out var text)) return line;
-            if (ParseHours(text) is { } hours) return line with { Hours = hours };
-
-            problems.Add($"#{id} on {date.ToString("d MMMM", CultureInfo.InvariantCulture)}: enter more than 0 and " +
-                         $"at most {MaxHours} hours, with up to 2 decimals. To leave the task out, remove it.");
-            return line;
-        }
-
-        var days = Days.Select(d => d with { Lines = d.Lines.Select(l => Change(d.Date, l)).ToList() }).ToList();
-        return (this with { Days = days }, problems);
+        if (Texts.TryGetValue(taskId, out var own)) return own;
+        var usual = $"#{taskId} {Offer(taskId)?.Task.Title}".Trim();
+        return usual.Length <= MaxText ? usual : usual[..MaxText].TrimEnd();
     }
 
-    public Draft Without(DateOnly date, int taskId) =>
-        ChangeDay(date, d => d with { Lines = d.Lines.Where(l => l.Suggestion.Task.Id != taskId).ToList() });
+    /// <summary>Where the hours go. Null when the person still has to choose.</summary>
+    public BcTask? Target(int taskId) => Offer(taskId) is { } offer
+        ? offer.Target ?? Targets.GetValueOrDefault(taskId) ?? offer.Before ?? offer.Suggested : null;
 
-    /// <summary>Puts one day back to what was suggested.</summary>
-    public Draft Reset(DateOnly date) => ChangeDay(date, d => Original(d.Report));
+    /// <summary>The project tasks to choose from. Only those of its own project, when that is known.</summary>
+    public IReadOnlyList<BcTask> Choices(int taskId)
+    {
+        var own = Offer(taskId)?.Project is { } project
+            ? Week.Choices.Where(c => string.Equals(c.ProjectNo, project.ProjectNo, StringComparison.OrdinalIgnoreCase)).ToList() : [];
+        return own.Count > 0 ? own : Week.Choices;
+    }
 
-    private Draft ChangeDay(DateOnly date, Func<DraftDay, DraftDay> change) =>
-        this with { Days = Days.Select(d => d.Date == date ? change(d) : d).ToList() };
+    private bool HasHours(Offer offer, DateOnly date) =>
+        Week.Lines.Any(l => l.Line.IsFor(offer, date))
+        || Additions.Any(a => a.TaskId == offer.Task.Id && a.Date == date);
 
-    private static DraftDay Original(DayReport day) =>
-        new(day, day.Suggestions.Select(s => new DraftLine(s, s.Hours)).ToList());
+    /// <summary>What is still to be logged for a task. Below 0 when more was logged.</summary>
+    private decimal Left(Offer offer, Func<int, decimal> notLeft) =>
+        offer.Task.Goal - offer.Logged - Added(offer.Task.Id) - notLeft(offer.Task.Id);
+
+    /// <summary>The completed hours of that day, if any, but never more than what is left.</summary>
+    private static decimal OnDay(Offer offer, DateOnly date, decimal left) =>
+        offer.Completed.TryGetValue(date, out var done) ? Math.Min(done, left) : left;
+
+    // ---------------- changes ----------------
+
+    /// <summary>
+    /// Adds the completed hours of the task that are not on a timesheet yet, even if that is more than a
+    /// full day. A task without any gets what the day is missing, up to what is left of its estimate.
+    /// </summary>
+    /// <param name="notLeft">Hours that are not to be added here, by DevOps ID: those in the drafts of other weeks, and those skipped by marking the task as done.</param>
+    public (Draft Draft, string Message) Add(int taskId, DateOnly date, Func<int, decimal> notLeft)
+    {
+        if (Offer(taskId) is not { } offer || Week.Days.FirstOrDefault(d => d.Date == date) is not { } day)
+            return (this, "That task or day is not available. Nothing was added.");
+        if (HasHours(offer, date))
+            return (this, $"#{taskId} already has hours on {Name(date)}. Nothing was added.");
+
+        var gap = day.Target - Total(day);
+        var left = Left(offer, notLeft);
+        var exact = offer.Task.CompletedHours > 0 && left > 0;
+        var hours = exact ? Math.Min(left, MaxHours) : gap <= 0 ? 1 : left > 0 ? Math.Min(gap, left) : gap;
+
+        var note = gap > 0 ? "" : day.State switch
+        {
+            DayState.Weekend => " That is a weekend, so check the hours.",
+            DayState.Holiday => " That is a holiday, so check the hours.",
+            _ => " That day was already full, so check the hours."
+        };
+        if (gap > 0 && hours > gap) note = " That is more than a full day, so check the hours.";
+        if (gap > 0 && left <= 0 && offer.Task.CompletedHours > 0)
+            note = " All its completed hours are on the timesheet already, so check the hours.";
+        var draft = this with { Additions = [.. Additions, new(taskId, date, hours)] };
+        if (offer.Target is null && offer.Before is null && !Targets.ContainsKey(taskId))
+        {
+            // Tasks of one story often go to the same project task, so the last choice is offered again.
+            var last = Additions.Select(a => Target(a.TaskId)).Concat(Targets.Values).LastOrDefault(t => Choices(taskId).Any(c => c == t));
+            if (last is not null) draft = draft with { Targets = new Dictionary<int, BcTask>(Targets) { [taskId] = last } };
+            note += (last ?? offer.Suggested) is { } used ? $" It goes to {used.TaskName}, so check that." : " Choose its project task.";
+        }
+
+        return (draft, $"Added {Hours(hours)} for #{taskId} on {Name(date)}.{note}");
+    }
+
+    /// <summary>
+    /// Fills each short day, without the tasks that are hidden. Completed hours written on a day go first, on that day. What is still
+    /// missing is shared between the tasks worked on that day, by the hours each has left or by
+    /// estimate. Days that are partly with the approver are left for the person.
+    /// </summary>
+    public (Draft Draft, string Message) Fill(Func<int, decimal> notLeft, Func<Offer, bool>? hidden = null)
+    {
+        var draft = this;
+        var estimated = false;
+        var days = Week.Days.Where(d => !d.PartlySent).ToList();
+
+        // Every day's own hours are placed before anything is shared, so that sharing cannot use them up.
+        foreach (var day in days)
+        {
+            var gap = draft.Missing(day);
+            var known = Usable(day).Where(o => o.Completed.ContainsKey(day.Date))
+                .Select(o => (o.Task.Id, Hours: OnDay(o, day.Date, draft.Left(o, notLeft)))).ToList();
+            Put(day, known.Sum(k => k.Hours) <= gap ? known
+                : known.Zip(HourSplitter.Split(gap, known.Select(k => k.Hours).ToList()), (k, share) => (k.Id, share)));
+        }
+
+        foreach (var day in days)
+        {
+            var usable = Usable(day);
+            var shares = HourSplitter.Split(draft.Missing(day), usable.Select(o => o.Task.CompletedHours > 0
+                ? draft.Left(o, notLeft) : o.Task.EstimateHours).ToList());
+            var parts = usable.Zip(shares, (o, share) => (Offer: o, Hours: o.Task.CompletedHours > 0
+                ? Math.Min(share, draft.Left(o, notLeft)) : share)).ToList();
+            estimated |= parts.Any(p => p.Hours > 0 && p.Offer.Task.CompletedHours <= 0);
+            Put(day, parts.Select(p => (p.Offer.Task.Id, p.Hours)));
+        }
+
+        List<Offer> Usable(WeekDay day) => draft.Missing(day) <= 0 ? [] : Week.Offers.Where(o =>
+            o.Worked.ContainsKey(day.Date) && hidden?.Invoke(o) != true && !draft.HasHours(o, day.Date)
+            && (o.Task.Goal <= 0 || draft.Left(o, notLeft) > 0)).ToList();
+
+        void Put(WeekDay day, IEnumerable<(int Id, decimal Hours)> parts) => draft = draft with
+        {
+            Additions = [.. draft.Additions, .. parts.Where(p => p.Hours > 0).Select(p => new Addition(p.Id, day.Date, p.Hours)).ToList()]
+        };
+
+        var count = draft.Additions.Count - Additions.Count;
+        var message = count == 0 ? "Nothing could be filled for you."
+            : $"Filled {count} {(count == 1 ? "entry" : "entries")} from your DevOps tasks. " +
+              (estimated ? "Some have no completed hours, so those are estimates. Check the hours." : "Check the hours.");
+
+        var left = Week.Days.Where(d => draft.Missing(d) > 0).ToList();
+        if (left.Any(d => d.PartlySent)) message += " Days that are partly submitted are left for you.";
+        if (left.Any(d => !d.PartlySent)) message += " Some days have no tasks you worked on, so add those yourself.";
+        return (draft, message);
+    }
+
+    public Draft Without(int taskId) => this with { Additions = Additions.Where(a => a.TaskId != taskId).ToList() };
+
+    /// <summary>
+    /// Applies what was typed. Emptying the hours removes them. A value that cannot be used is
+    /// reported and the old one stays, so one mistake does not lose the other changes.
+    /// </summary>
+    public (Draft Draft, IReadOnlyList<string> Problems) WithTyped(
+        IReadOnlyDictionary<(DateOnly, int), string> hours, IReadOnlyDictionary<int, string> texts,
+        IReadOnlyDictionary<int, string>? targets = null)
+    {
+        var problems = new List<string>();
+        var additions = new List<Addition>();
+
+        foreach (var a in Additions)
+        {
+            if (!hours.TryGetValue((a.Date, a.TaskId), out var typed)) additions.Add(a);
+            else if (ParseHours(typed) is { } value) additions.Add(a with { Hours = value });
+            else if (!string.IsNullOrWhiteSpace(typed))
+            {
+                additions.Add(a);
+                problems.Add($"#{a.TaskId} on {Name(a.Date)}: enter more than 0 and at most {MaxHours} hours, " +
+                             "with up to 2 decimals. Clear the box to remove it.");
+            }
+        }
+
+        var kept = new Dictionary<int, string>(Texts);
+        foreach (var (id, typed) in texts)
+        {
+            // A description is one line, so line breaks from pasted text become spaces.
+            var text = string.Join(' ', typed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (text == "") kept.Remove(id);
+            else if (text.Length > MaxText) problems.Add($"The description of #{id} is longer than {MaxText} characters.");
+            else if (text.Count(char.IsLetterOrDigit) < MinLetters) problems.Add($"The description of #{id} needs at least {MinLetters} letters or numbers.");
+            else kept[id] = text;
+        }
+
+        var chosen = new Dictionary<int, BcTask>(Targets);
+        foreach (var (id, key) in targets ?? new Dictionary<int, string>())
+            if (Week.Choices.FirstOrDefault(c => c.Key == key) is { } choice) chosen[id] = choice;
+
+        return (this with { Additions = additions, Texts = kept, Targets = chosen }, problems);
+    }
+
+    /// <summary>
+    /// Moves the additions to a newer reading of the same week. Those that are on the timesheet by
+    /// now, or whose task is no longer offered, are dropped.
+    /// </summary>
+    public (Draft Draft, int Dropped) MovedTo(WeekReport newer)
+    {
+        var empty = From(newer, Targets) with { Texts = Texts };
+        var kept = Additions.Where(a => empty.Offer(a.TaskId) is { } offer && !empty.HasHours(offer, a.Date)).ToList();
+        return (empty with { Additions = kept }, Additions.Count - kept.Count);
+    }
+
+    /// <summary>The DevOps tasks that cannot be saved until a project task is chosen.</summary>
+    public IReadOnlyList<int> Undecided => Additions.Select(a => a.TaskId).Distinct().Where(id => Target(id) is null).ToList();
+
+    // ---------------- wording ----------------
+
+    public static string Name(DateOnly date) => date.ToString("ddd d MMM", CultureInfo.InvariantCulture);
+    public static string Hours(decimal hours) => hours.ToString("0.##", CultureInfo.InvariantCulture) + "h";
 
     private static decimal? ParseHours(string text) =>
         decimal.TryParse(text, NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite,
@@ -74,8 +232,30 @@ public sealed record Draft(Guid Id, Report Report, IReadOnlyList<DraftDay> Days)
             ? hours : null;
 }
 
-/// <summary>The draft for this run of the app. Held in memory only, for the one person using it.</summary>
+/// <summary>The weeks opened in this run of the app. Held in memory only, for the one person using it.</summary>
 public sealed class DraftStore
 {
-    public Draft? Current { get; set; }
+    private readonly Dictionary<DateOnly, Draft> _weeks = [];
+
+    public Draft? Current { get; private set; }
+
+    /// <summary>What the last change did. Shown once.</summary>
+    public string? Message { get; set; }
+
+    public bool Reviewing { get; set; }
+
+    private int _saving;
+
+    /// <summary>False when a save is already running, such as after a double click.</summary>
+    public bool StartSaving() => Interlocked.Exchange(ref _saving, 1) == 0;
+
+    public void EndSaving() => Interlocked.Exchange(ref _saving, 0);
+
+    public Draft? Find(DateOnly week) => _weeks.GetValueOrDefault(week);
+
+    public void Show(Draft draft) => Current = _weeks[draft.Week.Start] = draft;
+
+    /// <summary>Hours a task has in the drafts of the other weeks.</summary>
+    public decimal AddedElsewhere(int taskId) =>
+        _weeks.Where(w => w.Key != Current?.Week.Start).Sum(w => w.Value.Added(taskId));
 }
