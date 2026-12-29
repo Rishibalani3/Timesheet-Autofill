@@ -41,8 +41,11 @@
         if (!document.querySelector("dialog[open]")) {
             const back = place && all("[name]").find(e => e.name === place.name && (place.value === null || e.value === place.value));
             const task = action.startsWith("add:") && document.querySelector(`#add-${action.split(":")[2]} summary`);
+            // The hours of a regular task are nearly always typed, so the box is ready for that.
+            const hours = action.startsWith("add:") && action.split(":")[2] < 0 && document.querySelector(`[name="hours:${action.slice(4)}"]`);
             const reviewed = action === "close" && document.querySelector('[value="review"]');
-            (reviewed || back || task || null)?.focus({ preventScroll: true });
+            (hours || reviewed || back || task || null)?.focus({ preventScroll: true });
+            if (hours) hours.select();
         }
         document.querySelector(".error")?.scrollIntoView({ block: "center" });
     }
@@ -111,6 +114,7 @@
 
     document.addEventListener("pointercancel", e => { if (e.pointerId === held?.pointer) letGo(); });
     document.addEventListener("keydown", e => { if (e.key === "Escape" && held) letGo(); });
+    document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.name === "new-name") { e.preventDefault(); keep("keep"); } });
     document.addEventListener("dragstart", e => { if (e.target.closest?.(".card")) e.preventDefault(); });
 
     // ---------------- everything else ----------------

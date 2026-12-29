@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using TimesheetAutofill.Core;
 
 namespace TimesheetAutofill.Web;
@@ -20,19 +19,18 @@ public sealed record FilledTask(
 public sealed class TaskHistory(string? path)
 {
     private readonly Lock _lock = new();
+    private readonly LocalFile<FilledTask> _file = new(path, "filled tasks");
     private Dictionary<int, FilledTask>? _tasks;
 
     /// <summary>Why the list may be incomplete. Null when all is well.</summary>
-    public string? Problem { get; private set; }
+    public string? Problem => _file.Problem;
 
     /// <summary>Each environment, company and employee has its own file, so a test never hides real tasks.</summary>
     public static string? PathFor(AppSettings settings)
     {
-        var folder = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (settings.Bc is not { } bc || folder == "") return null;
+        if (settings.Bc is not { } bc) return null;
         var owner = string.Join('\n', bc.TenantId, bc.Environment, bc.Company, bc.EmployeeNo, settings.DevOps?.Organization).ToLowerInvariant();
-        return Path.Combine(folder, "TimesheetAutofill",
-            $"filled-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owner)))[..12]}.json");
+        return LocalFile<FilledTask>.PathFor($"filled-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owner)))[..12]}.json");
     }
 
     public IReadOnlyList<FilledTask> All { get { lock (_lock) return [.. Tasks.Values]; } }
@@ -88,36 +86,9 @@ public sealed class TaskHistory(string? path)
         lock (_lock)
         {
             Tasks[id] = change(Tasks.GetValueOrDefault(id));
-            if (path is null) return;
-            try
-            {
-                // Written beside the old file and then swapped, so a crash cannot leave half a file.
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllText(path + ".new", JsonSerializer.Serialize(Tasks.Values));
-                File.Move(path + ".new", path, overwrite: true);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Problem = "The list of filled tasks could not be saved on this computer, so it is lost when the app closes.";
-            }
+            _file.Write(Tasks.Values);
         }
     }
 
-    private Dictionary<int, FilledTask> Tasks => _tasks ??= Read();
-
-    private Dictionary<int, FilledTask> Read()
-    {
-        if (path is null || !File.Exists(path)) return [];
-        try
-        {
-            return JsonSerializer.Deserialize<List<FilledTask>>(File.ReadAllText(path))!.ToDictionary(t => t.Id);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NullReferenceException)
-        {
-            Problem = "The earlier list of filled tasks could not be read, so a new one was started.";
-            try { File.Copy(path, path + ".unreadable", overwrite: true); }
-            catch (Exception copy) when (copy is IOException or UnauthorizedAccessException) { }
-            return [];
-        }
-    }
+    private Dictionary<int, FilledTask> Tasks => _tasks ??= _file.Read().DistinctBy(t => t.Id).ToDictionary(t => t.Id);
 }

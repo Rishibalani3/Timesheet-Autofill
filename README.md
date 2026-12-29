@@ -15,11 +15,14 @@ Shows your week from Business Central, and lets you fill the gaps by dragging in
 3. Lets you drag a task onto a day, or press **Add** and choose the day. It fills in the hours and starts the description with the task number. You can change both.
 4. Can fill the whole week for you, using the completed hours on each task.
 5. Keeps a list of the tasks you filled in. Mark one as done, and it is not offered again. If its completed hours grow later, it comes back highlighted, with only the extra hours.
-6. Lists everything you added. You can copy the list, or save it to your timesheet. You still submit in your usual portal.
+6. Keeps your regular tasks, such as a break or a daily call, in a list of their own.
+7. Lists everything you added. You can copy the list, or save it to your timesheet. You still submit in your usual portal.
 
 **The hours come from the completed hours on your tasks.** When you drag a task onto a day, all its completed hours that are not on a timesheet yet go there. **Fill the gaps for me** uses the history instead: if you raised them from 2 to 5 on Tuesday, Tuesday gets 3 hours. A task with no completed hours gets an estimate instead, and the app says so. Always check the hours.
 
 **The project and task are found for you.** The app looks for the project task with the same DevOps ID. If there is none, it follows the DevOps parents up to the story, feature or epic that a project is linked to. In that project it takes the task with the same name, or else suggests the one you used last. You choose only when none of this works. The review shows where every hour goes.
+
+**Regular tasks are for work that is not in DevOps.** Select **Add a regular task** and pick its project task. Then drag it onto a day, or press **Add** and **Every day** to put it on each day that is still short. It gets the hours it had the last time, or 1 hour, and you type the right ones. To share a list, put it in `REGULAR_TASKS`. Each card shows the project number and project task number to use there.
 
 **A task counts as already filled** when its logged hours have reached its completed hours, or its estimate if it has none. Hours are counted from eight weeks before the week shown.
 
@@ -82,6 +85,7 @@ Every setting is an environment variable, or a line in a `.env` file that git ig
 | `DEVOPS_EMAIL` | Only if your DevOps email differs from the one in Business Central | No | Keep private |
 | `DEVOPS_TASK_ESTIMATE_FIELDS`, `DEVOPS_BUG_ESTIMATE_FIELDS` | Only if your organization keeps estimates in its own fields | No | Keep private |
 | `DEVOPS_COMPLETED_FIELDS` | Only if the app does not find your completed hours. It looks for a field with a name such as Dev Completed or Completed Hours. | No | Keep private |
+| `REGULAR_TASKS` | Regular tasks to share, as `Lunch break: P100, 1001; Daily call: P100, 1000` | No | Keep private |
 | `APP_PORT`, `APP_TIME_ZONE`, `APP_FULL_DAY_HOURS` | Replace the port, time zone or working hours | No | No |
 | `APP_HOSTED` | `true` on a server | No | No |
 | `APP_ACCESS_KEY` | A password for a hosted copy, 16 characters or more | If hosted | **Yes** |
@@ -104,7 +108,7 @@ The message says what the app tried to read, the status, and where the token cam
 - Your data stays between your computer, Business Central, Azure DevOps and Microsoft sign-in.
 - The app never submits, and never changes hours that are already on your timesheet.
 - Your draft is kept in memory, and is gone when the app closes.
-- The list of filled tasks is kept in a small file on your computer, with task numbers, titles and hours. On Windows it is in `%LOCALAPPDATA%\TimesheetAutofill`. It is never in the project folder. Delete it to start a new list.
+- The lists of filled tasks and regular tasks are kept in small files on your computer, with names, numbers and hours. On Windows they are in `%LOCALAPPDATA%\TimesheetAutofill`. They are never in the project folder. Delete a file to start a new list.
 - Each person runs their own copy with their own settings. Never share your `.env`.
 
 ## Working on the code

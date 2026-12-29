@@ -30,6 +30,9 @@ public static partial class DayNotes
     public static bool Mentions(string? notes, DateOnly date, int devOpsId) =>
         Regex.IsMatch(On(notes, date), $@"(?<!\w)#{devOpsId}\b");
 
+    /// <summary>Whether the part for a day names any DevOps task.</summary>
+    public static bool HasNumber(string? notes, DateOnly date) => Regex.IsMatch(On(notes, date), @"(?<!\w)#\d+\b");
+
     /// <summary>
     /// Adds a day without touching what is there. Null when that cannot be done: the day has a part
     /// already, the text is not divided into days, or it would be too long.

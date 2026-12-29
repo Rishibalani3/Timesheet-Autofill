@@ -13,6 +13,7 @@ public sealed class DemoData(TimeProvider clock) : ITimesheetSource, IActivitySo
     private static readonly BcTask[] Tasks =
     [
         new(0, "P100", "Harbour Portal", "1000", "Meetings"),
+        new(0, "P100", "Harbour Portal", "1001", "Break"),
         new(0, "P100", "Harbour Portal", "1005", "Development"),
         new(2391, "P100", "Harbour Portal", "1010", "Reset password by email"),
         new(2425, "P100", "Harbour Portal", "1020", "Speed up the order search"),
@@ -22,6 +23,8 @@ public sealed class DemoData(TimeProvider clock) : ITimesheetSource, IActivitySo
         new(2417, "P200", "Northwind Stock", "2020", "Show count differences"),
         new(2436, "P200", "Northwind Stock", "2030", "Write the stock count guide")
     ];
+
+    public static IReadOnlyList<RegularTask> Regular { get; } = [new("Daily stand-ups", "P100", "1000"), new("Lunch break", "P100", "1001")];
 
     private readonly Dictionary<string, IReadOnlyList<SheetLine>> _saved = [];
 

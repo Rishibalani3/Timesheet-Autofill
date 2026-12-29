@@ -25,7 +25,7 @@ public static class SavePlan
 
         foreach (var a in additions.OrderBy(a => a.Date).ThenBy(a => a.TaskId))
         {
-            var target = draft.Target(a.TaskId) ?? throw new UserFacingException($"Choose a project task for #{a.TaskId} first.");
+            var target = draft.Target(a.TaskId) ?? throw new UserFacingException($"Choose a project task for {draft.Label(a.TaskId)} first.");
             if (a.Date < sheet.Sheet.Start || a.Date > sheet.Sheet.End) throw new ArgumentException("The day is not on this timesheet.");
 
             var text = draft.Text(a.TaskId);

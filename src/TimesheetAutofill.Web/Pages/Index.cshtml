@@ -98,10 +98,10 @@ else
                             <td>
                                 @if (row.Line is null)
                                 {
-                                    <textarea name="@IndexModel.TextName(row.TaskId!.Value)" rows="2" maxlength="@Draft.MaxText" aria-label="Description for #@row.TaskId">@row.Text</textarea>
+                                    <textarea name="@IndexModel.TextName(row.TaskId!.Value)" rows="2" maxlength="@Draft.MaxText" aria-label="Description for @draft.Label(row.TaskId!.Value)">@row.Text</textarea>
                                     @if (draft.Offer(row.TaskId.Value)!.Target is null)
                                     {
-                                        <select name="@IndexModel.TargetName(row.TaskId.Value)" aria-label="Project task for #@row.TaskId">
+                                        <select name="@IndexModel.TargetName(row.TaskId.Value)" aria-label="Project task for @draft.Label(row.TaskId!.Value)">
                                             <option value="">Choose a project task</option>
                                             @foreach (var project in Model.Choices(row.TaskId.Value))
                                             {
@@ -136,7 +136,7 @@ else
                                 <span class="chip @(row.Line?.Line.Status.ToString() ?? "New")">@(row.Line?.Line.Status.ToString() ?? "New")</span>
                                 @if (row.TaskId is { } id)
                                 {
-                                    <button class="plain" name="action" value="remove:@id" formnovalidate aria-label="Remove your new hours for #@id">Remove</button>
+                                    <button class="plain" name="action" value="remove:@id" formnovalidate aria-label="Remove your new hours for @draft.Label(id)">Remove</button>
                                 }
                             </td>
                             @foreach (var cell in row.Cells)
@@ -144,7 +144,7 @@ else
                                 <td class="day@(cell.Day.State == DayState.Weekend ? " off" : "")@(cell.Name is null ? "" : " new")" data-day="@IndexModel.Key(cell.Day.Date)">
                                     @if (cell.Name is not null)
                                     {
-                                        <input name="@cell.Name" value="@IndexModel.Number(cell.Hours)" inputmode="decimal" autocomplete="off" aria-label="Hours for #@row.TaskId on @Draft.Name(cell.Day.Date)" />
+                                        <input name="@cell.Name" value="@IndexModel.Number(cell.Hours)" inputmode="decimal" autocomplete="off" aria-label="Hours for @draft.Label(row.TaskId!.Value) on @Draft.Name(cell.Day.Date)" />
                                     }
                                     else if (cell.Hours != 0)
                                     {
@@ -178,9 +178,73 @@ else
             </table>
         </main>
 
-        <aside aria-label="Your Azure DevOps tasks">
-            <h2>DevOps tasks <small class="quiet">@Model.Offers.Count</small></h2>
+        <aside aria-label="Your tasks">
             <label class="find">Find a task <input type="search" id="find" autocomplete="off" /></label>
+            <h2>Regular tasks <small class="quiet">@draft.Week.Regular.Count</small></h2>
+            @if (Model.RegularProblem is { } lost)
+            {
+                <p class="notice">@lost</p>
+            }
+            @foreach (var offer in draft.Week.Regular)
+            {
+                var id = offer.Task.Id;
+                <div class="card" data-task="@id">
+                    <svg class="grip" width="20" height="44" viewBox="0 0 20 44" aria-hidden="true"><path d="M7 14h.01M13 14h.01M7 22h.01M13 22h.01M7 30h.01M13 30h.01" /></svg>
+                    <span class="task">@offer.Task.Title</span>
+                    <small class="quiet">@offer.Target!.ProjectName, @offer.Target.TaskName (@offer.Target.ProjectNo, @offer.Target.TaskNo)</small>
+                    @if (offer.Usual is { } usual)
+                    {
+                        <small>@Draft.Hours(usual) the last time</small>
+                    }
+                    @if (Model.CanRemove(id))
+                    {
+                        <button class="plain done" name="action" value="forget:@id" formnovalidate aria-label="Take @offer.Task.Title off your regular tasks">Take off the list</button>
+                    }
+                    <details id="add-@id">
+                        <summary aria-label="Add @offer.Task.Title to a day">Add</summary>
+                        <div role="group" aria-label="Choose a day">
+                            <button name="action" value="daily:@id" class="room">Every day<small>that is short</small></button>
+                            @foreach (var day in draft.Week.Days)
+                            {
+                                <button name="action" value="add:@IndexModel.Key(day.Date):@id" class="@(draft.Missing(day) > 0 ? "room" : null)">@IndexModel.Format(day.Date, "ddd")<small>@Model.Room(day)</small></button>
+                            }
+                        </div>
+                    </details>
+                </div>
+            }
+            @foreach (var unknown in draft.Week.Unknown)
+            {
+                <div class="notice">
+                    <p>@unknown.Name is not among the open project tasks (@unknown.ProjectNo, @unknown.TaskNo). Check its numbers, or press Read again.</p>
+                    @if (Model.CanRemove(unknown.Id))
+                    {
+                        <button class="plain done" name="action" value="forget:@unknown.Id" formnovalidate aria-label="Take @unknown.Name off your regular tasks">Take off the list</button>
+                    }
+                </div>
+            }
+            <details class="left" id="regular-new" open="@(Model.NewTask is not null)">
+                <summary>Add a regular task</summary>
+                <div class="stack">
+                    <p class="quiet">For work that is not in DevOps, such as a break or a daily call.</p>
+                    <label>Project task
+                        <select name="new-task">
+                            <option value="">Choose a project task</option>
+                            @foreach (var project in draft.Week.Choices.GroupBy(c => c.ProjectName))
+                            {
+                                <optgroup label="@project.Key">
+                                    @foreach (var choice in project)
+                                    {
+                                        <option value="@choice.Key" selected="@(choice.Key == Model.NewTask)">@choice.TaskName (@choice.TaskNo)</option>
+                                    }
+                                </optgroup>
+                            }
+                        </select>
+                    </label>
+                    <label>Name on the timesheet <input name="new-name" value="@Model.NewName" maxlength="100" autocomplete="off" placeholder="The project task's name" /></label>
+                    <button name="action" value="keep" formnovalidate class="second">Add to my regular tasks</button>
+                </div>
+            </details>
+            <h2>DevOps tasks <small class="quiet">@Model.Offers.Count</small></h2>
             @foreach (var offer in Model.Offers)
             {
                 var extra = Model.Extra(offer);

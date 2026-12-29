@@ -7,7 +7,8 @@ namespace TimesheetAutofill.Web;
 
 /// <summary>Every setting, read from environment variables. The list is in .env.example.</summary>
 public sealed partial record AppSettings(
-    bool Demo, bool Hosted, int Port, string? AccessKey, BcOptions? Bc, DevOpsOptions? DevOps, ReportOptions Report)
+    bool Demo, bool Hosted, int Port, string? AccessKey, BcOptions? Bc, DevOpsOptions? DevOps, ReportOptions Report,
+    IReadOnlyList<RegularTask> Regular)
 {
     private const int MinAccessKey = 16;
 
@@ -75,6 +76,19 @@ public sealed partial record AppSettings(
         if (hosted && (accessKey?.Length ?? 0) < MinAccessKey)
             problems.Add($"APP_ACCESS_KEY must be at least {MinAccessKey} characters when APP_HOSTED is true.");
 
+        // Written as "Name: project, task; Name: project, task".
+        var regular = new List<RegularTask>();
+        foreach (var item in Get("REGULAR_TASKS")?.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [])
+        {
+            // The last colon, because a name may hold one too.
+            var colon = item.LastIndexOf(':');
+            var numbers = item[(colon + 1)..].Split(',', StringSplitOptions.TrimEntries);
+            if (colon < 1 || numbers.Length != 2 || numbers.Contains(""))
+                problems.Add($"REGULAR_TASKS: write \"{item}\" as a name, a colon, the project number, a comma and the project task number.");
+            else if (RegularTask.Problem(item[..colon].Trim()) is { } wrong) problems.Add($"REGULAR_TASKS: {wrong}");
+            else regular.Add(new RegularTask(item[..colon].Trim(), numbers[0].ToUpperInvariant(), numbers[1].ToUpperInvariant()));
+        }
+
         decimal? fullDay = null;
         if (Get("APP_FULL_DAY_HOURS") is { } hoursText)
         {
@@ -121,6 +135,6 @@ public sealed partial record AppSettings(
         if (problems.Count > 0) throw new UserFacingException(string.Join(Environment.NewLine, problems));
 
         return new AppSettings(demo, hosted, port, accessKey, bc, devOps,
-            new ReportOptions(Get("DEVOPS_EMAIL"), zone, fullDay));
+            new ReportOptions(Get("DEVOPS_EMAIL"), zone, fullDay), regular);
     }
 }

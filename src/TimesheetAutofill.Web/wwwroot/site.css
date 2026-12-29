@@ -129,6 +129,8 @@ aside h2 small { display: inline; }
 .card details button.room { background: var(--note); }
 .left { border-top: 1px solid var(--line); padding-top: .4rem; }
 .left summary { cursor: pointer; font-weight: 600; min-height: 32px; }
+.left select { min-height: 44px; width: 100%; }
+.left .stack { padding: .4rem 0; }
 .left li { padding: .4rem 0; font-size: 14px; }
 .left .task { font-weight: 500; }
 button.plain.done { display: inline-block; justify-self: start; padding: 0; color: var(--accent); }

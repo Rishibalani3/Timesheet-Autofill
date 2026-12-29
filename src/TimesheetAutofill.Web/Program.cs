@@ -30,6 +30,8 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<BcTokenCache>();
 builder.Services.AddSingleton<DraftStore>();
 builder.Services.AddSingleton(new TaskHistory(TaskHistory.PathFor(settings)));
+builder.Services.AddSingleton(new RegularTasks(
+    settings.Demo && settings.Regular.Count == 0 ? DemoData.Regular : settings.Regular, RegularTasks.PathFor(settings)));
 builder.Services.AddScoped<ReportService>();
 builder.Services.AddScoped<SaveService>();
 

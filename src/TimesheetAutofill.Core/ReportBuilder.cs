@@ -34,6 +34,7 @@ public static class ReportBuilder
             input.Activity.Warnings)
         {
             Choices = Ranked(input),
+            Past = input.Lines,
             Sheets = input.Sheets.Where(s => s.Start <= dates[^1] && s.End >= dates[0])
                 .Select(s => new SheetContent(s, input.Lines.Where(l => l.TimesheetNo == s.TimesheetNo).ToList())).ToList()
         };

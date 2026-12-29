@@ -20,16 +20,16 @@ public sealed record Draft(
     /// <summary>Seven of these, one for each day, still fit on one line in Business Central.</summary>
     public const int MaxText = 250;
 
-    /// <summary>The usual timesheet portal does not accept a shorter description.</summary>
-    private const int MinLetters = 5;
-
     /// <param name="targets">Choices made in other weeks.</param>
     public static Draft From(WeekReport week, IReadOnlyDictionary<int, BcTask>? targets = null) =>
         new(Guid.NewGuid(), week, [], new Dictionary<int, string>(), targets ?? new Dictionary<int, BcTask>());
 
     // ---------------- what it holds ----------------
 
-    public Offer? Offer(int taskId) => Week.Offers.FirstOrDefault(o => o.Task.Id == taskId);
+    public Offer? Offer(int taskId) => Week.Offers.Concat(Week.Regular).FirstOrDefault(o => o.Task.Id == taskId);
+
+    /// <summary>What a message calls a task: its DevOps number, or the name of a regular task.</summary>
+    public string Label(int taskId) => Offer(taskId) is { Regular: true } offer ? offer.Task.Title : $"#{taskId}";
 
     /// <summary>Hours on a day, counting what is on the timesheet and what would be added.</summary>
     public decimal Total(WeekDay day) => day.Logged + Additions.Where(a => a.Date == day.Date).Sum(a => a.Hours);
@@ -43,7 +43,7 @@ public sealed record Draft(
     public string Text(int taskId)
     {
         if (Texts.TryGetValue(taskId, out var own)) return own;
-        var usual = $"#{taskId} {Offer(taskId)?.Task.Title}".Trim();
+        var usual = Offer(taskId) is { Regular: true } offer ? offer.Task.Title : $"#{taskId} {Offer(taskId)?.Task.Title}".Trim();
         return usual.Length <= MaxText ? usual : usual[..MaxText].TrimEnd();
     }
 
@@ -76,6 +76,7 @@ public sealed record Draft(
     /// <summary>
     /// Adds the completed hours of the task that are not on a timesheet yet, even if that is more than a
     /// full day. A task without any gets what the day is missing, up to what is left of its estimate.
+    /// A regular task gets the hours it had the last time.
     /// </summary>
     /// <param name="notLeft">Hours that are not to be added here, by DevOps ID: those in the drafts of other weeks, and those skipped by marking the task as done.</param>
     public (Draft Draft, string Message) Add(int taskId, DateOnly date, Func<int, decimal> notLeft)
@@ -83,12 +84,13 @@ public sealed record Draft(
         if (Offer(taskId) is not { } offer || Week.Days.FirstOrDefault(d => d.Date == date) is not { } day)
             return (this, "That task or day is not available. Nothing was added.");
         if (HasHours(offer, date))
-            return (this, $"#{taskId} already has hours on {Name(date)}. Nothing was added.");
+            return (this, $"{Label(taskId)} already has hours on {Name(date)}. Nothing was added.");
 
         var gap = day.Target - Total(day);
         var left = Left(offer, notLeft);
         var exact = offer.Task.CompletedHours > 0 && left > 0;
-        var hours = exact ? Math.Min(left, MaxHours) : gap <= 0 ? 1 : left > 0 ? Math.Min(gap, left) : gap;
+        var hours = offer.Regular ? gap > 0 ? Math.Min(offer.Usual ?? 1, gap) : offer.Usual ?? 1
+            : exact ? Math.Min(left, MaxHours) : gap <= 0 ? 1 : left > 0 ? Math.Min(gap, left) : gap;
 
         var note = gap > 0 ? "" : day.State switch
         {
@@ -99,16 +101,18 @@ public sealed record Draft(
         if (gap > 0 && hours > gap) note = " That is more than a full day, so check the hours.";
         if (gap > 0 && left <= 0 && offer.Task.CompletedHours > 0)
             note = " All its completed hours are on the timesheet already, so check the hours.";
+        if (offer is { Regular: true, Usual: null }) note += " Type the right hours.";
+        if (offer.Regular && MayBeThere(offer, date)) note += $" {offer.Target!.TaskName} has other hours that day, so check that it is not there twice.";
         var draft = this with { Additions = [.. Additions, new(taskId, date, hours)] };
         if (offer.Target is null && offer.Before is null && !Targets.ContainsKey(taskId))
         {
             // Tasks of one story often go to the same project task, so the last choice is offered again.
-            var last = Additions.Select(a => Target(a.TaskId)).Concat(Targets.Values).LastOrDefault(t => Choices(taskId).Any(c => c == t));
+            var last = Additions.Where(a => Offer(a.TaskId) is { Regular: false }).Select(a => Target(a.TaskId)).Concat(Targets.Values).LastOrDefault(t => Choices(taskId).Any(c => c == t));
             if (last is not null) draft = draft with { Targets = new Dictionary<int, BcTask>(Targets) { [taskId] = last } };
             note += (last ?? offer.Suggested) is { } used ? $" It goes to {used.TaskName}, so check that." : " Choose its project task.";
         }
 
-        return (draft, $"Added {Hours(hours)} for #{taskId} on {Name(date)}.{note}");
+        return (draft, $"Added {Hours(hours)} for {Label(taskId)} on {Name(date)}.{note}");
     }
 
     /// <summary>
@@ -163,6 +167,25 @@ public sealed record Draft(
         return (draft, message);
     }
 
+    /// <summary>
+    /// Adds a task to every day that is still short, such as a daily call. Days that have it already
+    /// and days that are partly with the approver are left alone.
+    /// </summary>
+    public (Draft Draft, string Message) AddDaily(int taskId)
+    {
+        if (Offer(taskId) is not { } offer) return (this, "That task is not available. Nothing was added.");
+        var days = Week.Days.Where(d => Missing(d) > 0 && !d.PartlySent && !HasHours(offer, d.Date)).ToList();
+        if (days.Count == 0) return (this, $"No day needs {Label(taskId)}. Nothing was added.");
+
+        var draft = days.Aggregate(this, (draft, day) => draft.Add(taskId, day.Date, _ => 0).Draft);
+        var twice = days.Where(d => MayBeThere(offer, d.Date)).Select(d => Name(d.Date)).ToList();
+        return (draft, $"Added {Label(taskId)} to {string.Join(", ", days.Select(d => Name(d.Date)))}. Check the hours."
+            + (twice.Count == 0 ? "" : $" {offer.Target!.TaskName} has other hours on {string.Join(", ", twice)}, so check that it is not there twice."));
+    }
+
+    /// <summary>Whether its project task has hours that day with another text, which could be the same work.</summary>
+    private bool MayBeThere(Offer offer, DateOnly date) => Week.Lines.Any(l => l.Line.IsFor(offer.Target!) && l.Line.On(date) > 0);
+
     public Draft Without(int taskId) => this with { Additions = Additions.Where(a => a.TaskId != taskId).ToList() };
 
     /// <summary>
@@ -183,7 +206,7 @@ public sealed record Draft(
             else if (!string.IsNullOrWhiteSpace(typed))
             {
                 additions.Add(a);
-                problems.Add($"#{a.TaskId} on {Name(a.Date)}: enter more than 0 and at most {MaxHours} hours, " +
+                problems.Add($"{Label(a.TaskId)} on {Name(a.Date)}: enter more than 0 and at most {MaxHours} hours, " +
                              "with up to 2 decimals. Clear the box to remove it.");
             }
         }
@@ -194,8 +217,8 @@ public sealed record Draft(
             // A description is one line, so line breaks from pasted text become spaces.
             var text = string.Join(' ', typed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
             if (text == "") kept.Remove(id);
-            else if (text.Length > MaxText) problems.Add($"The description of #{id} is longer than {MaxText} characters.");
-            else if (text.Count(char.IsLetterOrDigit) < MinLetters) problems.Add($"The description of #{id} needs at least {MinLetters} letters or numbers.");
+            else if (text.Length > MaxText) problems.Add($"The description of {Label(id)} is longer than {MaxText} characters.");
+            else if (text.Count(char.IsLetterOrDigit) < RegularTask.MinLetters) problems.Add($"The description of {Label(id)} needs at least {RegularTask.MinLetters} letters or numbers.");
             else kept[id] = text;
         }
 
@@ -254,6 +277,13 @@ public sealed class DraftStore
     public Draft? Find(DateOnly week) => _weeks.GetValueOrDefault(week);
 
     public void Show(Draft draft) => Current = _weeks[draft.Week.Start] = draft;
+
+    /// <summary>Uses another list of regular tasks in every open week.</summary>
+    public void Use(IReadOnlyList<RegularTask> regular)
+    {
+        foreach (var (week, draft) in _weeks.ToList()) _weeks[week] = draft with { Week = draft.Week.With(regular) };
+        if (Current is { } current) Current = _weeks[current.Week.Start];
+    }
 
     /// <summary>Hours a task has in the drafts of the other weeks.</summary>
     public decimal AddedElsewhere(int taskId) =>

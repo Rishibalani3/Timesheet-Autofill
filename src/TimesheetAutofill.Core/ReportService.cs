@@ -15,7 +15,8 @@ public sealed class ReportService(
     private const int SheetsAtOnce = 4;
 
     /// <param name="week">Any day of the week to read. The current week when null.</param>
-    public async Task<WeekReport> RunAsync(DateOnly? week, CancellationToken ct)
+    /// <param name="regular">The person's regular tasks.</param>
+    public async Task<WeekReport> RunAsync(DateOnly? week, CancellationToken ct, IReadOnlyList<RegularTask>? regular = null)
     {
         var warnings = new List<string>();
         var employee = await timesheets.GetEmployeeAsync(ct);
@@ -65,9 +66,9 @@ public sealed class ReportService(
 
         var parents = await ParentsAsync(ids.Except(tasks.Select(t => t.DevOpsId)).ToList(), warnings, ct);
 
-        // What a person can choose from: the projects they log time on, and those their tasks belong to.
+        // What a person can choose from: the projects they log time on, and those their DevOps and regular tasks belong to.
         var projects = lines.Select(l => l.ProjectNo).Concat(parents?.Projects.Select(p => p.ProjectNo) ?? [])
-            .Where(p => p.Trim() != "").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            .Concat(regular?.Select(r => r.ProjectNo) ?? []).Where(p => p.Trim() != "").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         IReadOnlyList<BcTask> choices = [];
         try { choices = projects.Count == 0 ? [] : await timesheets.GetProjectTasksAsync(projects, ct); }
         catch (UserFacingException) { warnings.Add("The list of project tasks could not be read, so tasks that are not in Business Central cannot be added."); }
@@ -75,7 +76,7 @@ public sealed class ReportService(
         var report = ReportBuilder.Build(new ReportInput(
             first, today, fullDay, holidays ?? new HashSet<DateOnly>(), sheets, lines, names, tasks, worked, parents, choices));
 
-        return report with { Warnings = [.. warnings, .. report.Warnings] };
+        return (report with { Warnings = [.. warnings, .. report.Warnings] }).With(regular ?? []);
     }
 
     /// <summary>Only narrows the choice of a project, so a failure here must not stop the week.</summary>

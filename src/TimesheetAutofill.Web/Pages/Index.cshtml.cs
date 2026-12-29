@@ -7,7 +7,7 @@ using TimesheetAutofill.Core;
 
 namespace TimesheetAutofill.Web.Pages;
 
-public class IndexModel(ReportService reports, SaveService saving, DraftStore store, TaskHistory history, AppSettings settings, TimeProvider clock) : PageModel
+public class IndexModel(ReportService reports, SaveService saving, DraftStore store, TaskHistory history, RegularTasks regular, AppSettings settings, TimeProvider clock) : PageModel
 {
     private const string DateFormat = "yyyy-MM-dd";
     private const string HoursPrefix = "hours:";
@@ -40,7 +40,7 @@ public class IndexModel(ReportService reports, SaveService saving, DraftStore st
 
         try
         {
-            var read = await reports.RunAsync(start, ct);
+            var read = await reports.RunAsync(start, ct, regular.All);
 
             // Looked up again, because it may have been changed while Business Central was answering.
             if (store.Find(read.Start) is { } before)
@@ -61,7 +61,7 @@ public class IndexModel(ReportService reports, SaveService saving, DraftStore st
     /// <summary>
     /// Every button sends the whole draft, so nothing typed elsewhere on the page is lost.
     /// <paramref name="action"/> is "add:day:task", "remove:task", "fill", "review", "close",
-    /// "done:task", "undo:task", "save:list" or "update".
+    /// "daily:task", "keep", "forget:task", "done:task", "undo:task", "save:list" or "update".
     /// </summary>
     public async Task<IActionResult> OnPostEditAsync(Guid draftId, string? action, CancellationToken ct)
     {
@@ -81,10 +81,30 @@ public class IndexModel(ReportService reports, SaveService saving, DraftStore st
                 break;
             case ["remove", var id] when int.TryParse(id, out var task):
                 changed = changed.Without(task);
-                message = $"Removed your new hours for #{task}.";
+                message = $"Removed your new hours for {draft.Label(task)}.";
                 break;
             case ["fill"]:
                 (changed, message) = changed.Fill(NotLeft, history.Hides);
+                break;
+            case ["daily", var id] when int.TryParse(id, out var task):
+                (changed, message) = changed.AddDaily(task);
+                break;
+            case ["keep"]:
+                (message, var refused) = Keep(changed);
+                if (refused is not null) problems.Add(refused);
+                changed = changed with { Week = changed.Week.With(regular.All) };
+                store.Use(regular.All);
+                break;
+            case ["forget", var id] when int.TryParse(id, out var task):
+                var name = changed.Label(task);
+                if (changed.Added(task) + store.AddedElsewhere(task) > 0)
+                    message = $"{name} has new hours that are not saved yet. Save or remove them first.";
+                else if (regular.Remove(task))
+                {
+                    message = $"Took {name} off your regular tasks.";
+                    changed = changed with { Week = changed.Week.With(regular.All) };
+                    store.Use(regular.All);
+                }
                 break;
             case ["done", var id] when int.TryParse(id, out var task):
                 message = changed.Added(task) + store.AddedElsewhere(task) > 0 ? $"#{task} has new hours that are not saved yet. Save or remove them first."
@@ -110,6 +130,17 @@ public class IndexModel(ReportService reports, SaveService saving, DraftStore st
         return problems.Count > 0 ? Show([.. problems]) : RedirectToPage(null, "");
     }
 
+    /// <summary>Adds the task that was picked to the regular tasks.</summary>
+    private (string? Message, string? Problem) Keep(Draft draft)
+    {
+        (NewTask, NewName) = (Request.Form["new-task"].ToString(), string.Join(' ', Request.Form["new-name"].ToString().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+        if (draft.Week.Choices.FirstOrDefault(c => c.Key == NewTask) is not { } target) return (null, "Choose the project task of the new regular task.");
+        var name = NewName == "" ? target.TaskName.Trim() : NewName;
+        if (RegularTask.Problem(name) is { } problem) return (null, problem);
+        return regular.Add(new RegularTask(name, target.ProjectNo, target.TaskNo))
+            ? ($"Added {name} to your regular tasks.", null) : (null, $"{name} is one of your regular tasks already.");
+    }
+
     private async Task<IActionResult> SaveAsync(Draft draft, CancellationToken ct)
     {
         if (!store.StartSaving()) return Show("Your time is already being saved.");
@@ -119,13 +150,13 @@ public class IndexModel(ReportService reports, SaveService saving, DraftStore st
             var result = await saving.SaveAsync(draft, ct);
             if (result.Saved.Count == 0) return Show(result.Problem!);
 
-            foreach (var task in result.Saved.GroupBy(a => a.TaskId)) history.Filled(draft.Offer(task.Key)!.Task, task);
+            foreach (var task in result.Saved.Where(a => draft.Offer(a.TaskId) is { Regular: false }).GroupBy(a => a.TaskId)) history.Filled(draft.Offer(task.Key)!.Task, task);
             draft = draft with { Additions = draft.Additions.Except(result.Saved).ToList() };
             store.Show(draft);
             store.Message = $"Saved {Draft.Hours(result.Saved.Sum(a => a.Hours))} to your timesheet. It is not submitted yet.";
 
             // The time is saved whatever happens here, so a failure must not look like a failed save.
-            try { store.Show(draft.MovedTo(await reports.RunAsync(draft.Week.Start, CancellationToken.None)).Draft); }
+            try { store.Show(draft.MovedTo(await reports.RunAsync(draft.Week.Start, CancellationToken.None, regular.All)).Draft); }
             catch (UserFacingException) { store.Message += " Press Read again to see it."; }
 
             return result.Problem is null ? RedirectToPage(null, "") : Show(result.Problem);
@@ -223,6 +254,12 @@ public class IndexModel(ReportService reports, SaveService saving, DraftStore st
     private decimal NotLeft(int task) => store.AddedElsewhere(task) + history.Skipped(task);
 
     public string? HistoryProblem => history.Problem;
+    public string? RegularProblem => regular.Problem;
+    public bool CanRemove(int task) => regular.CanRemove(task);
+
+    /// <summary>What was filled in for a new regular task, when it could not be added.</summary>
+    public string? NewTask { get; private set; }
+    public string? NewName { get; private set; }
 
     /// <summary>Hours completed after the task was marked as done, and not on a timesheet yet.</summary>
     public decimal Extra(Offer offer) => history.Extra(offer);
